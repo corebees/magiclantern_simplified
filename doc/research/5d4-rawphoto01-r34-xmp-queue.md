@@ -15,6 +15,8 @@ R34 is a variant of the R33 experimental snapshot. A comparison of the two sourc
 
 In `debug.c`, the XMP task sleeps once for approximately 2.7 s after taking the first queue record and before any FIO operation. HOLD timestamps and R34 diagnostic markers were added. `zebra.c` stops registering the legacy R24C–R27 Debug probe group and gates two diagnostic FIO dumps. The asynchronous queue, RAW sampling, photometry and XMP writer already existed in R33; the R34 delta cannot be applied alone to this fork.
 
+The exact [R33→R34 source patch](patches/rawphoto01-r33-to-r34.patch) has SHA-256 `c4fdd18e08273aad5677a159182f67de89a15d53a8b1b6e34904e6ea2cc46839`. Applying it to the two archived R33 files reproduced both R34 files byte for byte. It is a provenance artifact that depends on the R33 experimental source, not a standalone patch for this fork.
+
 The R33 ZIP SHA-256 recorded in the workcard is `cd7a9b6c14f359d989cf82c64f6e762dcacd7575aeabd3e36369fab89d2cd319`. The R34 build ZIP SHA-256 recorded in the workcard and export manifest is `6af60ee97e4917a0be8ff1dea7ea5911c0b4a40050d65a664b4347aa87e1a418`. The review archive excludes generated ZIPs and `autoexec.bin`; the fork review did not repeat either build or binary hash verification.
 
 ## Hardware result and limits
