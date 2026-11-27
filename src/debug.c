@@ -22,6 +22,10 @@
 #include "fw-signature.h"
 #include "lvinfo.h"
 #include "raw.h"
+#if defined(CONFIG_5D4_133) && defined(CONFIG_RAWPHOTO01_RESEARCH)
+#include "fio-ml.h"
+#include "math.h"
+#endif
 #include "rom_values.h"
 
 #ifdef CONFIG_DEBUG_INTERCEPT
@@ -884,7 +888,1275 @@ extern int show_cpu_usage_flag;
 static int gui_events_show = 0;
 static MENU_SELECT_FUNC(gui_events_toggle);
 
+#if defined(CONFIG_5D4_133) && defined(CONFIG_RAWPHOTO01_RESEARCH)
+#define RAWPHOTO_CLASS_SHTSS 0xA5
+#define RAWPHOTO_STORE_LEVEL 2
+#define RAWPHOTO_TIMEOUT_MS 60000u
+#define RAWPHOTO_WRITER22_ADDR 0xD0058008u
+#define RAWPHOTO_WRITER22_CHANGES 32
+#define RAWPHOTO_WRITER22_DELTA (4548u * (0x17920u / 8))
+#define RAWPHOTO_MPU_MAX_REGIONS 16
+
+struct rawphoto_writer_sample
+{
+    unsigned timestamp;
+    uint32_t address_word;
+    int file_number;
+    int valid;
+};
+
+struct rawphoto_mpu_region
+{
+    uint32_t base;
+    uint32_t size;
+    uint32_t access;
+};
+
+struct rawphoto_mpu_snapshot
+{
+    struct rawphoto_writer_sample terminal;
+    uint32_t cpsr;
+    uint32_t midr;
+    uint32_t mpidr;
+    uint32_t sctlr;
+    uint32_t mpuir;
+    unsigned count;
+    struct rawphoto_mpu_region region[RAWPHOTO_MPU_MAX_REGIONS];
+};
+
+static void rawphoto_snapshot_mpu(struct rawphoto_mpu_snapshot *snapshot)
+{
+    asm volatile("mrs %0, cpsr" : "=r"(snapshot->cpsr));
+    if ((snapshot->cpsr & 0x1f) == 0x10)
+        return;
+
+    uint32_t irq = cli();
+    uint32_t selector;
+    asm volatile(
+        "mrc p15, 0, %0, c0, c0, 0\n"
+        "mrc p15, 0, %1, c0, c0, 5\n"
+        "mrc p15, 0, %2, c1, c0, 0\n"
+        "mrc p15, 0, %3, c0, c0, 4\n"
+        "mrc p15, 0, %4, c6, c2, 0"
+        : "=r"(snapshot->midr), "=r"(snapshot->mpidr),
+          "=r"(snapshot->sctlr), "=r"(snapshot->mpuir), "=r"(selector)
+        :
+        : "memory");
+
+    snapshot->count = MIN((snapshot->mpuir >> 8) & 0xff, RAWPHOTO_MPU_MAX_REGIONS);
+    for (unsigned i = 0; i < snapshot->count; i++)
+    {
+        struct rawphoto_mpu_region *region = &snapshot->region[i];
+        asm volatile(
+            "mcr p15, 0, %3, c6, c2, 0\n"
+            "isb\n"
+            "mrc p15, 0, %0, c6, c1, 0\n"
+            "mrc p15, 0, %1, c6, c1, 2\n"
+            "mrc p15, 0, %2, c6, c1, 4"
+            : "=r"(region->base), "=r"(region->size), "=r"(region->access)
+            : "r"(i)
+            : "memory");
+    }
+    asm volatile("mcr p15, 0, %0, c6, c2, 0\n"
+                 "isb" :: "r"(selector) : "memory");
+    sei(irq);
+}
+
+struct rawphoto_mocom_snapshot
+{
+    unsigned timestamp;
+    unsigned row;
+    uint32_t callback;
+    uint32_t context;
+    uint32_t table;
+    int valid;
+};
+
+static void rawphoto_snapshot_mocom(struct rawphoto_mocom_snapshot *snapshot)
+{
+    snapshot->timestamp = (unsigned)get_ms_clock();
+    snapshot->row = *(const volatile uint8_t *)0xA1C1u;
+    snapshot->table = *(const volatile uint32_t *)0x284C8u;
+    if (snapshot->row == 2)
+    {
+        const volatile uint32_t *slot = (const volatile uint32_t *)0x3F378u;
+        snapshot->callback = slot[0];
+        snapshot->context = slot[1];
+        snapshot->valid = 1;
+    }
+}
+
+static void rawphoto_log_mocom(unsigned id, const char *stage,
+                               const struct rawphoto_mocom_snapshot *snapshot)
+{
+    DryosDebugMsg(0, 15, "R33 %08x MOCom %s valid=%d ms=%08x row=%d",
+                  id, stage, snapshot->valid, snapshot->timestamp, (int)snapshot->row);
+    DryosDebugMsg(0, 15, "R33 %08x MOCom %s cb=%08x ctx=%08x table=%08x",
+                  id, stage, snapshot->callback, snapshot->context, snapshot->table);
+}
+
+#define RAWPHOTO_MOCOM_ORIGINAL 0xFE48CD75u
+#define RAWPHOTO_MOCOM_CLEAR 0xFE4EF889u
+#define RAWPHOTO_USEC_TIMER 0xD400000Cu
+
+enum rawphoto_ack_state
+{
+    RAWPHOTO_ACK_OFF,
+    RAWPHOTO_ACK_ARMED,
+    RAWPHOTO_ACK_WRITING,
+    RAWPHOTO_ACK_READY,
+};
+
+static unsigned rawphoto_ack_state;
+static struct
+{
+    uint32_t timer;
+    uint32_t payload;
+    uint32_t destination;
+    uint32_t capture_valid;
+    uint32_t writer_word;
+    int fields_valid;
+    uint32_t mpidr;
+    uint32_t cpsr;
+} rawphoto_ack;
+
+static unsigned rawphoto_lossless_state;
+static struct
+{
+    uint32_t timer;
+    uint32_t job;
+    uint32_t status;
+    uint32_t quantity;
+    uint32_t writer_word;
+    uint32_t mpidr;
+    uint32_t dictionary_lock;
+    uint32_t descriptor;
+    uint32_t rd_bay_address;
+    int descriptor_result;
+    uint32_t primary;
+    uint32_t phase_done;
+    uint32_t phase_expected;
+    uint32_t stage_flags;
+    uint32_t stage_busy;
+    uint32_t stage_hold;
+    uint32_t lossless_stage;
+    uint32_t stage_ec;
+    uint32_t stage_f0;
+    uint32_t stage_type;
+    uint32_t stage_index;
+    uint32_t stage_count;
+    uint32_t stage_mode;
+    uint32_t extra_guard;
+    uint32_t global_gate;
+    uint32_t global_fallback;
+} rawphoto_lossless;
+
+static const volatile uint32_t *rawphoto_words(uint32_t address, unsigned bytes)
+{
+    /* Main-core RAM views observed in the port. Never normalize an address. */
+    if ((address & 3u) || address < 0x4000u || address > 0x80000000u - bytes ||
+        (address < 0x40000000u && address > 0x40000000u - bytes))
+        return NULL;
+    return (const volatile uint32_t *)(uintptr_t)address;
+}
+
+static int rawphoto_snapshot_descriptor(uint32_t handle)
+{
+    static const char name[] = "DEVELOP_COMPONENT";
+    const volatile uint32_t *job = rawphoto_words(handle, 0x14);
+    if (!job || job[0] != *(const volatile uint32_t *)0xFE852880u)
+        return -1;
+
+    const volatile uint32_t *job_data = rawphoto_words(job[1], 0x1438);
+    if (!job_data)
+        return -2;
+
+    /* FE49A900 and FE49B138 derive their job base from handle[1]+0x250. */
+    rawphoto_lossless.primary = job_data[0x1434 / 4];
+    rawphoto_lossless.phase_done = job_data[0x1424 / 4];
+    rawphoto_lossless.phase_expected = job_data[0xA40 / 4];
+    const volatile uint8_t *job_bytes = (const volatile uint8_t *)job_data;
+    rawphoto_lossless.stage_flags = (job_bytes[0x49B] << 16) |
+                                    (job_bytes[0x4A4] << 8) | job_bytes[0x4B8];
+    rawphoto_lossless.stage_busy = job_data[0x10B4 / 4];
+    rawphoto_lossless.stage_hold = job_data[0x3B4 / 4];
+    rawphoto_lossless.stage_ec = job_data[0x33C / 4];
+    rawphoto_lossless.stage_f0 = job_data[0x340 / 4];
+    rawphoto_lossless.stage_type = job[0x10 / 4];
+    rawphoto_lossless.stage_index = job_data[0xA34 / 4];
+    rawphoto_lossless.stage_count = job_bytes[0x28B];
+    rawphoto_lossless.stage_mode = job_bytes[0x28C];
+    rawphoto_lossless.extra_guard = job_bytes[0x648];
+    rawphoto_lossless.global_gate = *(const volatile uint32_t *)0x506Cu;
+    rawphoto_lossless.global_fallback = *(const volatile uint32_t *)0x4F28u;
+
+
+    const volatile uint32_t *properties = rawphoto_words(job_data[0x1410 / 4], 12);
+    if (!properties ||
+        properties[0] != *(const volatile uint32_t *)0xFEB7EC28u)
+        return -3;
+
+    const volatile uint32_t *dictionary = rawphoto_words(properties[2], 24);
+    if (!dictionary || dictionary[0] != *(const volatile uint32_t *)0x95ACu)
+        return -4;
+
+    rawphoto_lossless.dictionary_lock = dictionary[2];
+    if (!(rawphoto_lossless.dictionary_lock & 1u))
+        return -5;
+
+    unsigned buckets = dictionary[3];
+    if (!buckets || buckets > 256 ||
+        !rawphoto_words(properties[2], 24 + buckets * 4))
+        return -6;
+
+    uint32_t hash = 0;
+    for (unsigned i = 0; i < sizeof(name) - 1; i++)
+        hash = hash * 19u + (unsigned char)name[i];
+
+    uint32_t node_address = dictionary[6 + hash % buckets];
+    for (unsigned limit = 0; node_address && limit < 16; limit++)
+    {
+        const volatile uint32_t *node = rawphoto_words(node_address, 8 + sizeof(name));
+        if (!node)
+            return -7;
+        const volatile char *key = (const volatile char *)(node + 2);
+        unsigned i = 0;
+        while (i < sizeof(name) && key[i] == name[i])
+            i++;
+        if (i != sizeof(name))
+        {
+            node_address = node[0];
+            continue;
+        }
+
+        const volatile uint32_t *property = rawphoto_words(node[1], 16);
+        const volatile uint32_t *record =
+            property ? rawphoto_words(property[3], 0xF8) : NULL;
+        if (!record)
+            return -8;
+        if (record[0] != handle)
+            record += 0xF0 / 4;
+        if (record[0] != handle || !rawphoto_words((uintptr_t)record, 0xC4))
+            return -9;
+        rawphoto_lossless.lossless_stage = record[0xC0 / 4];
+
+        const volatile uint32_t *component = rawphoto_words(record[1], 0x30);
+        const volatile uint32_t *outer =
+            component ? rawphoto_words(component[0x2C / 4], 0x24) : NULL;
+        if (!outer || outer[0x20 / 4] != handle)
+            return -10;
+        const volatile uint32_t *inner = rawphoto_words(outer[0], 0x40);
+        if (!inner)
+            return -11;
+        rawphoto_lossless.descriptor = outer[0];
+        rawphoto_lossless.rd_bay_address = inner[0x3C / 4];
+        return 1;
+    }
+    return -12;
+}
+
+#define RAWPHOTO_BAYER_PITCH 12068u
+#define RAWPHOTO_BAYER_ROW_BYTES 14u
+#define RAWPHOTO_BAYER_ROWS 2u
+
+static const uint16_t rawphoto_region_xy[][2] = {{144, 52}, {2600, 1300}, {6000, 4100}};
+static uint8_t rawphoto_bayer[COUNT(rawphoto_region_xy)][RAWPHOTO_BAYER_ROWS][RAWPHOTO_BAYER_ROW_BYTES];
+static int rawphoto_bayer_result;
+static struct rawphoto_mpu_snapshot rawphoto_bayer_mpu;
+
+#define RAWPHOTO_GRID_COLS 32u
+#define RAWPHOTO_GRID_ROWS 24u
+#define RAWPHOTO_GRID_BUDGET_US 3000u
+
+static uint16_t rawphoto_grid[RAWPHOTO_GRID_ROWS][RAWPHOTO_GRID_COLS][RAWPHOTO_BAYER_ROW_BYTES / 2u];
+static uint16_t rawphoto_black_grid[RAWPHOTO_GRID_ROWS][RAWPHOTO_BAYER_ROW_BYTES / 2u];
+static struct
+{
+    uint16_t x;
+    uint16_t y;
+} rawphoto_grid_positions[RAWPHOTO_GRID_ROWS][RAWPHOTO_GRID_COLS];
+
+static void rawphoto_init_grid_positions(void)
+{
+    for (unsigned row = 0; row < RAWPHOTO_GRID_ROWS; row++)
+        for (unsigned col = 0; col < RAWPHOTO_GRID_COLS; col++)
+        {
+            uint32_t jitter = (row * RAWPHOTO_GRID_COLS + col + 1u) * 0x9E3779B1u;
+            jitter = (jitter ^ (jitter >> 16)) * 0x85EBCA6Bu;
+            jitter = (jitter ^ (jitter >> 13)) * 0xC2B2AE35u;
+            jitter ^= jitter >> 16;
+
+            unsigned left = col * 843u / RAWPHOTO_GRID_COLS;
+            unsigned right = (col + 1u) * 843u / RAWPHOTO_GRID_COLS;
+            unsigned top = row * 4502u / RAWPHOTO_GRID_ROWS;
+            unsigned bottom = (row + 1u) * 4502u / RAWPHOTO_GRID_ROWS;
+            rawphoto_grid_positions[row][col].x =
+                136u + 8u * (left + (jitter & 0xFFFFu) % (right - left));
+            rawphoto_grid_positions[row][col].y =
+                42u + top + (jitter >> 16) % (bottom - top);
+        }
+}
+
+static unsigned rawphoto_grid_rows;
+static unsigned rawphoto_black_level;
+static uint32_t rawphoto_grid_start;
+static uint32_t rawphoto_grid_elapsed;
+static uint32_t rawphoto_photometry_start;
+static uint32_t rawphoto_photometry_elapsed;
+static unsigned rawphoto_green_median;
+static int rawphoto_photometry_done;
+
+static uint32_t rawphoto_usec_timer(void);
+
+static void rawphoto_copy_grid(uint32_t bay)
+{
+    rawphoto_grid_start = rawphoto_usec_timer();
+    for (unsigned row = 0; row < RAWPHOTO_GRID_ROWS; row++)
+    {
+        for (unsigned col = 0; col < RAWPHOTO_GRID_COLS; col++)
+        {
+            unsigned x = rawphoto_grid_positions[row][col].x;
+            unsigned y = rawphoto_grid_positions[row][col].y;
+            uint32_t address = bay + y * RAWPHOTO_BAYER_PITCH + x * 7u / 4u;
+            const volatile uint16_t *source = (const volatile uint16_t *)(uintptr_t)address;
+            for (unsigned j = 0; j < RAWPHOTO_BAYER_ROW_BYTES / 2u; j++)
+                rawphoto_grid[row][col][j] = source[j];
+        }
+        unsigned black_y = 100u + row * 184u;
+        const volatile uint16_t *black =
+            (const volatile uint16_t *)(uintptr_t)(bay + black_y * RAWPHOTO_BAYER_PITCH + 56u);
+        for (unsigned j = 0; j < RAWPHOTO_BAYER_ROW_BYTES / 2u; j++)
+            rawphoto_black_grid[row][j] = black[j];
+        rawphoto_grid_rows++;
+        if (rawphoto_usec_timer() - rawphoto_grid_start >= RAWPHOTO_GRID_BUDGET_US)
+            break;
+    }
+    rawphoto_grid_elapsed = rawphoto_usec_timer() - rawphoto_grid_start;
+}
+
+static void rawphoto_green_values(const uint16_t *word, unsigned green[4])
+{
+    /* Even row, even origin, RGGB. Select samples b, d, f, h. */
+    green[0] = ((word[0] & 3u) << 12) | (word[1] >> 4);
+    green[1] = ((word[2] & 63u) << 8) | (word[3] >> 8);
+    green[2] = ((word[4] & 1023u) << 4) | (word[5] >> 12);
+    green[3] = word[6] & 0x3FFFu;
+}
+
+static void rawphoto_green_odd_row(const uint16_t *word, unsigned green[4])
+{
+    /* Odd row, even origin, RGGB. Select samples a, c, e, g. */
+    green[0] = word[0] >> 2;
+    green[1] = ((word[1] & 15u) << 10) | (word[2] >> 6);
+    green[2] = ((word[3] & 255u) << 6) | (word[4] >> 10);
+    green[3] = ((word[5] & 4095u) << 2) | (word[6] >> 14);
+}
+
+static void rawphoto_measure_photometry(void)
+{
+    if (rawphoto_photometry_done ||
+        __atomic_load_n(&rawphoto_lossless_state, __ATOMIC_ACQUIRE) != RAWPHOTO_ACK_READY ||
+        rawphoto_grid_rows != RAWPHOTO_GRID_ROWS)
+        return;
+
+    rawphoto_photometry_start = rawphoto_usec_timer();
+    uint16_t bins[256] = {0};
+    unsigned target = (RAWPHOTO_GRID_COLS * RAWPHOTO_GRID_ROWS * 4u - 1u) / 2u;
+    unsigned bucket = 0;
+
+    for (unsigned pass = 0; pass < 2; pass++)
+    {
+        for (unsigned row = 0; row < RAWPHOTO_GRID_ROWS; row++)
+            for (unsigned col = 0; col < RAWPHOTO_GRID_COLS; col++)
+            {
+                unsigned green[4];
+                if (rawphoto_grid_positions[row][col].y & 1u)
+                    rawphoto_green_odd_row(rawphoto_grid[row][col], green);
+                else
+                    rawphoto_green_values(rawphoto_grid[row][col], green);
+                for (unsigned i = 0; i < COUNT(green); i++)
+                {
+                    if (!pass)
+                        bins[green[i] >> 6]++;
+                    else if ((green[i] >> 6) == bucket)
+                        bins[green[i] & 63u]++;
+                }
+            }
+
+        unsigned index = 0;
+        while (target >= bins[index])
+            target -= bins[index++];
+        if (!pass)
+        {
+            bucket = index;
+            memset(bins, 0, sizeof(bins));
+        }
+        else
+            rawphoto_green_median = bucket * 64u + index;
+    }
+    unsigned sum = 0;
+    for (unsigned row = 0; row < RAWPHOTO_GRID_ROWS; row++)
+    {
+        unsigned green[4];
+        rawphoto_green_values(rawphoto_black_grid[row], green);
+        for (unsigned i = 0; i < COUNT(green); i++)
+            sum += green[i];
+    }
+    rawphoto_black_level = (sum + RAWPHOTO_GRID_ROWS * 2u) / (RAWPHOTO_GRID_ROWS * 4u);
+    rawphoto_photometry_elapsed = rawphoto_usec_timer() - rawphoto_photometry_start;
+    rawphoto_photometry_done = 1;
+}
+
+static int rawphoto_copy_bayer(void)
+{
+    uint32_t base = rawphoto_lossless.primary;
+    uint32_t bay = rawphoto_lossless.rd_bay_address;
+    if (rawphoto_lossless.descriptor_result != 1 ||
+        !rawphoto_ack.fields_valid || rawphoto_ack.capture_valid != 1 ||
+        base != rawphoto_ack.destination ||
+        base < 0x40000000u || base > 0x80000000u - RAWPHOTO_WRITER22_DELTA ||
+        bay != base + 0xBC9Eu || rawphoto_lossless.stage_type != 0x10000u)
+        return -1;
+
+    uint32_t terminal = (base & 0x3FFFFFFFu) + RAWPHOTO_WRITER22_DELTA;
+    if (rawphoto_ack.writer_word != terminal || rawphoto_lossless.writer_word != terminal)
+        return -2;
+
+    if (rawphoto_lossless.stage_mode != 0 || rawphoto_lossless.stage_ec != 7 ||
+        rawphoto_lossless.stage_f0 != 7 || rawphoto_lossless.lossless_stage != 1 ||
+        rawphoto_lossless.phase_done != 0 || rawphoto_lossless.phase_expected != 0x10004u)
+        return -3;
+
+    rawphoto_snapshot_mpu(&rawphoto_bayer_mpu);
+    const struct rawphoto_mpu_snapshot *mpu = &rawphoto_bayer_mpu;
+    if (mpu->mpidr != 0 || !(mpu->sctlr & 1) || mpu->count != 8 ||
+        mpu->region[0].base || mpu->region[0].size != 0x3F ||
+        mpu->region[0].access != 0x320)
+        return -4;
+
+    /* Reject any higher-priority region intersecting the allocation. */
+    for (unsigned i = 1; i < mpu->count; i++)
+    {
+        const struct rawphoto_mpu_region *region = &mpu->region[i];
+        if (!(region->size & 1u))
+            continue;
+        unsigned exponent = ((region->size >> 1) & 31u) + 1u;
+        if (exponent < 5 || exponent >= 32)
+            return -4;
+        uint32_t size = 1u << exponent;
+        uint32_t start = region->base & ~(size - 1);
+        if (start < base + RAWPHOTO_WRITER22_DELTA &&
+            (start >= base || base - start < size))
+            return -4;
+    }
+
+    for (unsigned i = 0; i < COUNT(rawphoto_region_xy); i++)
+    {
+        unsigned x = rawphoto_region_xy[i][0];
+        unsigned y = rawphoto_region_xy[i][1];
+        for (unsigned row = 0; row < RAWPHOTO_BAYER_ROWS; row++)
+        {
+            uint32_t address = bay + (y + row) * RAWPHOTO_BAYER_PITCH + x * 7u / 4u;
+            const volatile uint8_t *source = (const volatile uint8_t *)(uintptr_t)address;
+            for (unsigned j = 0; j < RAWPHOTO_BAYER_ROW_BYTES; j++)
+                rawphoto_bayer[i][row][j] = source[j];
+        }
+    }
+    /* All grid x coordinates are multiples of eight and pitch is even. */
+    if (!(bay & 1u))
+        rawphoto_copy_grid(bay);
+    return 1;
+}
+
+static uint32_t rawphoto_usec_timer(void)
+{
+    return *(const volatile uint32_t *)RAWPHOTO_USEC_TIMER;
+}
+
+static void rawphoto_mocom_wrapper(uint32_t context, uint32_t message, uint32_t payload)
+{
+    if (message == 6u && payload && context && !(context & 3u) &&
+        __atomic_load_n(&rawphoto_ack_state, __ATOMIC_ACQUIRE) == RAWPHOTO_ACK_ARMED &&
+        context == *(const volatile uint32_t *)0x284C8u &&
+        *(const volatile uint32_t *)(uintptr_t)context == RAWPHOTO_MOCOM_CLEAR &&
+        payload == *(const volatile uint32_t *)0xA044u)
+    {
+        unsigned expected = RAWPHOTO_ACK_ARMED;
+        if (__atomic_compare_exchange_n(&rawphoto_ack_state, &expected,
+                                        RAWPHOTO_ACK_WRITING, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        {
+            rawphoto_ack.timer = rawphoto_usec_timer();
+            rawphoto_ack.payload = payload;
+            rawphoto_ack.writer_word = *(const volatile uint32_t *)RAWPHOTO_WRITER22_ADDR;
+            rawphoto_ack.destination = 0;
+            rawphoto_ack.capture_valid = 0;
+            /* This is the still-live object passed back to the main CAPC
+             * waiter, which reads +0xC8 after this callback signals it. */
+            rawphoto_ack.fields_valid = !(payload & 3u) &&
+                payload >= 0x40000000u && payload <= 0x80000000u - 0xCCu;
+            if (rawphoto_ack.fields_valid)
+            {
+                const volatile uint32_t *object = (const volatile uint32_t *)(uintptr_t)payload;
+                rawphoto_ack.destination = object[0x98 / 4];
+                rawphoto_ack.capture_valid = object[0xC8 / 4];
+            }
+            asm volatile("mrc p15, 0, %0, c0, c0, 5" : "=r"(rawphoto_ack.mpidr));
+            asm volatile("mrs %0, cpsr" : "=r"(rawphoto_ack.cpsr));
+            __atomic_store_n(&rawphoto_ack_state, RAWPHOTO_ACK_READY, __ATOMIC_RELEASE);
+        }
+    }
+
+    if (message == 0x307u && context && !(context & 3u) &&
+        payload >= 0x4000u && payload <= 0x80000000u - 12u && !(payload & 3u) &&
+        __atomic_load_n(&rawphoto_ack_state, __ATOMIC_ACQUIRE) == RAWPHOTO_ACK_READY &&
+        __atomic_load_n(&rawphoto_lossless_state, __ATOMIC_ACQUIRE) == RAWPHOTO_ACK_ARMED &&
+        context == *(const volatile uint32_t *)0x284C8u &&
+        ((const volatile uint32_t *)(uintptr_t)context)[3] == 0xFE55E529u &&
+        *(const volatile uint32_t *)0xA054u == 0xFE4EC875u)
+    {
+        unsigned expected = RAWPHOTO_ACK_ARMED;
+        if (__atomic_compare_exchange_n(&rawphoto_lossless_state, &expected,
+                                        RAWPHOTO_ACK_WRITING, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        {
+            const volatile uint32_t *words = (const volatile uint32_t *)(uintptr_t)payload;
+            rawphoto_lossless.timer = rawphoto_usec_timer();
+            rawphoto_lossless.quantity = words[0];
+            rawphoto_lossless.status = words[1];
+            rawphoto_lossless.job = words[2];
+            rawphoto_lossless.writer_word = *(const volatile uint32_t *)RAWPHOTO_WRITER22_ADDR;
+            asm volatile("mrc p15, 0, %0, c0, c0, 5" : "=r"(rawphoto_lossless.mpidr));
+            rawphoto_lossless.dictionary_lock = 0;
+            rawphoto_lossless.descriptor = 0;
+            rawphoto_lossless.rd_bay_address = 0;
+            rawphoto_lossless.descriptor_result = 0;
+            rawphoto_lossless.primary = 0;
+            rawphoto_lossless.phase_done = 0;
+            rawphoto_lossless.phase_expected = 0;
+            rawphoto_lossless.stage_flags = 0;
+            rawphoto_lossless.stage_busy = 0;
+            rawphoto_lossless.stage_hold = 0;
+            rawphoto_lossless.lossless_stage = UINT32_MAX;
+            rawphoto_lossless.stage_ec = 0;
+            rawphoto_lossless.stage_f0 = 0;
+            rawphoto_lossless.stage_type = 0;
+            rawphoto_lossless.stage_index = 0;
+            rawphoto_lossless.stage_count = 0;
+            rawphoto_lossless.stage_mode = 0;
+            rawphoto_lossless.extra_guard = 0;
+            rawphoto_lossless.global_gate = 0;
+            rawphoto_lossless.global_fallback = 0;
+            if (rawphoto_lossless.mpidr == 0 && rawphoto_lossless.status == 0 &&
+                rawphoto_lossless.quantity && rawphoto_lossless.quantity != UINT32_MAX)
+                rawphoto_lossless.descriptor_result =
+                    rawphoto_snapshot_descriptor(rawphoto_lossless.job);
+            rawphoto_bayer_result = rawphoto_copy_bayer();
+            __atomic_store_n(&rawphoto_lossless_state, RAWPHOTO_ACK_READY, __ATOMIC_RELEASE);
+        }
+    }
+
+    void (*original)(uint32_t, uint32_t, uint32_t) =
+        (void *)RAWPHOTO_MOCOM_ORIGINAL;
+    original(context, message, payload);
+}
+
+static int rawphoto_install_mocom(void)
+{
+    uint32_t mpidr;
+    asm volatile("mrc p15, 0, %0, c0, c0, 5" : "=r"(mpidr));
+    if (mpidr != 0)
+        return 0;
+
+    uint32_t irq = cli();
+    volatile uint32_t *slot = (volatile uint32_t *)0x3F378u;
+    uint32_t context = *(const volatile uint32_t *)0x284C8u;
+    uintptr_t wrapper = (uintptr_t)rawphoto_mocom_wrapper;
+    uint32_t installed = slot[0];
+    int valid = *(const volatile uint8_t *)0xA1C1u == 2 &&
+                context && !(context & 3) && slot[1] == context &&
+                (installed == RAWPHOTO_MOCOM_ORIGINAL || installed == wrapper);
+    if (valid && installed == RAWPHOTO_MOCOM_ORIGINAL)
+    {
+        slot[0] = wrapper;
+        asm volatile("dsb sy" ::: "memory");
+        valid = slot[0] == wrapper;
+    }
+    sei(irq);
+    return valid;
+}
+
+static void rawphoto_disarm_ack(void)
+{
+    unsigned expected = RAWPHOTO_ACK_ARMED;
+    __atomic_compare_exchange_n(&rawphoto_ack_state, &expected, RAWPHOTO_ACK_OFF,
+                                0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    expected = RAWPHOTO_ACK_ARMED;
+    __atomic_compare_exchange_n(&rawphoto_lossless_state, &expected, RAWPHOTO_ACK_OFF,
+                                0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+}
+
+static struct semaphore *rawphoto_log_sem;
+static struct
+{
+    uintptr_t logger;
+    unsigned id;
+    struct card_info *card;
+    int file_before;
+    int original;
+    int armed;
+    int arm_rc;
+    struct rawphoto_writer_sample idle;
+    struct rawphoto_writer_sample review;
+    struct rawphoto_writer_sample changes[RAWPHOTO_WRITER22_CHANGES];
+    unsigned change_count;
+    unsigned dropped_changes;
+    uint32_t last_word;
+    struct rawphoto_mpu_snapshot mpu;
+    uint32_t terminal_timer;
+    struct rawphoto_mocom_snapshot mocom_idle;
+    struct rawphoto_mocom_snapshot mocom_review;
+} rawphoto_log;
+
+/* FW 1.3.3 publishes a 0x324-byte DryOS allocation at 0x5414. */
+static uintptr_t rawphoto_logger(void)
+{
+    return *(volatile uint32_t *)0x5414;
+}
+
+static int rawphoto_store_level(uintptr_t state)
+{
+    if (state < 0x4000 || state > 0x40000000 - 0x324 || (state & 3) ||
+        state != rawphoto_logger())
+        return -1;
+
+    const volatile uint32_t *header = (const volatile uint32_t *)state;
+    if (header[0] != *(volatile uint32_t *)0x2C04 || !header[3])
+        return -1;
+
+    int level = *(const volatile uint8_t *)(state + 0x213);
+    return state == rawphoto_logger() && level <= 15 ? level : -1;
+}
+
+/* Serialized by rawphoto_log_sem. Keep the original value on failure
+ * so Cancel can retry on the same logger instance. */
+static int rawphoto_restore(const char *reason, int file_after)
+{
+    rawphoto_disarm_ack();
+    int before = rawphoto_store_level(rawphoto_log.logger);
+    int restore_rc = 0;
+
+    if (before >= 0 && before != rawphoto_log.original)
+        restore_rc = call("dmstore", RAWPHOTO_CLASS_SHTSS, rawphoto_log.original);
+
+    int restored = rawphoto_store_level(rawphoto_log.logger);
+    DryosDebugMsg(0, 15, "R33 %08x %s A5 orig=%d arm=%d pre=%d restored=%d",
+                  rawphoto_log.id, reason, rawphoto_log.original,
+                  rawphoto_log.armed, before, restored);
+    DryosDebugMsg(0, 15, "R33 %08x dmstore arm_rc=%d restore_rc=%d files=%d/%d",
+                  rawphoto_log.id, rawphoto_log.arm_rc, restore_rc,
+                  rawphoto_log.file_before, file_after);
+
+    if (restored != rawphoto_log.original)
+    {
+        NotifyBox(8000, "R33 %08x restore failed (%d/%d)", rawphoto_log.id,
+                  rawphoto_log.original, restored);
+        return 0;
+    }
+
+    rawphoto_log.logger = 0;
+    return 1;
+}
+
+static int rawphoto_lock(void)
+{
+    return rawphoto_log_sem && take_semaphore(rawphoto_log_sem, 0) == 0;
+}
+
+#define RAWPHOTO_SEQUENCE_SHOTS 10u
+
+static struct rawphoto_sequence_record
+{
+    int file;
+    int bayer_result;
+    unsigned rows;
+    int photometry_done;
+    unsigned median;
+    uint32_t ack_timer;
+    uint32_t copy_start;
+    uint32_t copy_elapsed;
+    uint32_t worker_start;
+    uint32_t worker_elapsed;
+    uint32_t job;
+    uint32_t status;
+    uint32_t quantity;
+    uint32_t sidecar_at;
+    uint32_t sidecar_elapsed;
+    int sidecar_result;
+    unsigned sidecar_bytes;
+    unsigned black_level;
+    int ev_x100000;
+    int via_export;
+    uint32_t queued_at;
+    uint32_t check_us;
+    uint32_t create_us;
+    uint32_t write_us;
+    uint32_t close_us;
+    uint8_t bayer[sizeof(rawphoto_bayer)];
+} rawphoto_sequence[RAWPHOTO_SEQUENCE_SHOTS];
+static unsigned rawphoto_sequence_count;
+static int rawphoto_sequence_last_file;
+static struct semaphore *rawphoto_writer_sem;
+static int rawphoto_writer_started;
+static unsigned rawphoto_writer_published;
+static unsigned rawphoto_writer_done;
+static unsigned rawphoto_writer_peak;
+
+static void rawphoto_arm_next_frame(void)
+{
+    rawphoto_grid_rows = 0;
+    rawphoto_grid_start = 0;
+    rawphoto_grid_elapsed = 0;
+    rawphoto_photometry_start = 0;
+    rawphoto_photometry_elapsed = 0;
+    rawphoto_green_median = 0;
+    rawphoto_black_level = 0;
+    rawphoto_photometry_done = 0;
+    rawphoto_bayer_result = 0;
+    __atomic_store_n(&rawphoto_lossless_state, RAWPHOTO_ACK_ARMED, __ATOMIC_RELEASE);
+    __atomic_store_n(&rawphoto_ack_state, RAWPHOTO_ACK_ARMED, __ATOMIC_RELEASE);
+}
+
+/* Export a diagnostic exposure correction, isolated from production sidecars. */
+static void rawphoto_benchmark_sidecar(struct rawphoto_sequence_record *record)
+{
+    static const char format[] =
+        "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"Magic Lantern\">\n"
+        "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n"
+        "<rdf:Description rdf:about=\"\" "
+        "xmlns:crs=\"http://ns.adobe.com/camera-raw-settings/1.0/\" "
+        "xmlns:bench=\"https://magiclantern.fm/ns/rawphoto/1.0/\" "
+        "crs:ProcessVersion=\"6.7\" crs:Exposure2012=\"%s%d.%05d\" "
+        "bench:Session=\"%08x\" bench:FileNumber=\"%d\" bench:GreenP50=\"%d\"/>\n"
+        "</rdf:RDF>\n</x:xmpmeta>\n";
+    if (!record->photometry_done || get_shooting_card() != rawphoto_log.card)
+        return;
+
+    char path[80];
+    char xml[512];
+    snprintf(path, sizeof(path), "%s:/ML/LOGS/R%03X%04d.XMP",
+             rawphoto_log.card->drive_letter, rawphoto_log.id & 0xFFFu, record->file);
+    if (record->black_level == 0 || record->black_level >= 15000u)
+    {
+        record->sidecar_result = -6;
+        return;
+    }
+    const int range = 15000 - (int)record->black_level;
+    const int signal = COERCE((int)record->median - (int)record->black_level, 1, range);
+    const float correction = -4.0f + log2f((float)range) - log2f((float)signal);
+    record->ev_x100000 = (int)(correction * 100000.0f);
+    int magnitude = ABS(record->ev_x100000);
+    int size = snprintf(xml, sizeof(xml), format, record->ev_x100000 < 0 ? "-" : "",
+                        magnitude / 100000, magnitude % 100000, rawphoto_log.id,
+                        record->file, (int)record->median);
+    if (size <= 0 || size >= (int)sizeof(xml))
+    {
+        record->sidecar_result = -1;
+        return;
+    }
+
+    record->sidecar_at = rawphoto_usec_timer();
+    if (is_file(path))
+    {
+        record->sidecar_result = -2;
+        return;
+    }
+
+    uint32_t phase = rawphoto_usec_timer();
+    record->check_us = phase - record->sidecar_at;
+    FILE *out = FIO_CreateFile(path);
+    uint32_t opened_at = rawphoto_usec_timer();
+    record->create_us = opened_at - phase;
+    if (!out)
+    {
+        record->sidecar_elapsed = rawphoto_usec_timer() - record->sidecar_at;
+        record->sidecar_result = -3;
+        return;
+    }
+    int written = FIO_WriteFile(out, xml, size);
+    uint32_t written_at = rawphoto_usec_timer();
+    FIO_CloseFile(out);
+    uint32_t closed_at = rawphoto_usec_timer();
+    record->write_us = written_at - opened_at;
+    record->close_us = closed_at - written_at;
+    record->sidecar_elapsed = closed_at - record->sidecar_at;
+    if (written != size)
+    {
+        record->sidecar_result = -4;
+        return;
+    }
+    uint32_t file_size = 0;
+    if (FIO_GetFileSize(path, &file_size) || file_size != (unsigned)size)
+    {
+        record->sidecar_result = -5;
+        return;
+    }
+    record->sidecar_result = 1;
+    record->sidecar_bytes = file_size;
+}
+
+static void rawphoto_sidecar_task(void *unused)
+{
+    (void)unused;
+    for (;;)
+    {
+        if (take_semaphore(rawphoto_writer_sem, 0) != 0)
+            continue;
+        for (;;)
+        {
+            unsigned done = __atomic_load_n(&rawphoto_writer_done, __ATOMIC_ACQUIRE);
+            unsigned count = __atomic_load_n(&rawphoto_writer_published, __ATOMIC_ACQUIRE);
+            if (done >= count)
+                break;
+
+            rawphoto_benchmark_sidecar(&rawphoto_sequence[done]);
+            __atomic_store_n(&rawphoto_writer_done, done + 1, __ATOMIC_RELEASE);
+        }
+    }
+}
+
+static int rawphoto_prepare_writer(void)
+{
+    if (!rawphoto_writer_sem)
+        rawphoto_writer_sem = create_named_semaphore("r33_xmp", SEM_CREATE_LOCKED);
+    if (!rawphoto_writer_sem)
+        return 0;
+    if (!rawphoto_writer_started)
+    {
+        uint32_t task = task_create("r33_sidecar", 0x1B, 0x2000,
+                                    rawphoto_sidecar_task, NULL);
+        if (!task || task == UINT32_MAX || (task & 1u))
+            return 0;
+        rawphoto_writer_started = 1;
+    }
+    return __atomic_load_n(&rawphoto_writer_done, __ATOMIC_ACQUIRE) ==
+           __atomic_load_n(&rawphoto_writer_published, __ATOMIC_ACQUIRE);
+}
+
+/* Runs only in a task holding rawphoto_log_sem. */
+static void rawphoto_collect_frame(int file_number, int rearm)
+{
+    if (rawphoto_sequence_count >= RAWPHOTO_SEQUENCE_SHOTS ||
+        __atomic_load_n(&rawphoto_lossless_state, __ATOMIC_ACQUIRE) != RAWPHOTO_ACK_READY)
+        return;
+
+    rawphoto_measure_photometry();
+    if (file_number == rawphoto_sequence_last_file)
+        return;
+
+    struct rawphoto_sequence_record *record = &rawphoto_sequence[rawphoto_sequence_count++];
+    memset(record, 0, sizeof(*record));
+    record->file = file_number;
+    record->bayer_result = rawphoto_bayer_result;
+    record->rows = rawphoto_grid_rows;
+    record->photometry_done = rawphoto_photometry_done;
+    record->median = rawphoto_green_median;
+    record->black_level = rawphoto_black_level;
+    record->ev_x100000 = 0;
+    record->ack_timer = rawphoto_ack.timer;
+    record->copy_start = rawphoto_grid_start;
+    record->copy_elapsed = rawphoto_grid_elapsed;
+    record->worker_start = rawphoto_photometry_start;
+    record->worker_elapsed = rawphoto_photometry_elapsed;
+    record->job = rawphoto_lossless.job;
+    record->status = rawphoto_lossless.status;
+    record->quantity = rawphoto_lossless.quantity;
+    if (record->bayer_result == 1)
+        memcpy(record->bayer, rawphoto_bayer, sizeof(record->bayer));
+    rawphoto_sequence_last_file = file_number;
+
+    record->via_export = !rearm;
+    record->sidecar_at = 0;
+    record->sidecar_elapsed = 0;
+    record->sidecar_result = 0;
+    record->sidecar_bytes = 0;
+    if (rearm && rawphoto_sequence_count < RAWPHOTO_SEQUENCE_SHOTS)
+        rawphoto_arm_next_frame();
+    record->queued_at = rawphoto_usec_timer();
+    unsigned depth = rawphoto_sequence_count -
+        __atomic_load_n(&rawphoto_writer_done, __ATOMIC_ACQUIRE);
+    rawphoto_writer_peak = MAX(rawphoto_writer_peak, depth);
+    __atomic_store_n(&rawphoto_writer_published, rawphoto_sequence_count, __ATOMIC_RELEASE);
+    give_semaphore(rawphoto_writer_sem);
+}
+
+static void rawphoto_log_sequence(unsigned id)
+{
+    static const char hex[] = "0123456789abcdef";
+    DryosDebugMsg(0, 15, "R33 %08x SEQ count=%d",
+                  id, (int)rawphoto_sequence_count);
+    DryosDebugMsg(0, 15, "R33 %08x QUEUE peak=%d done=%d cap=%d",
+                  id, (int)rawphoto_writer_peak,
+                  (int)__atomic_load_n(&rawphoto_writer_done, __ATOMIC_ACQUIRE),
+                  (int)RAWPHOTO_SEQUENCE_SHOTS);
+    for (unsigned frame = 0; frame < rawphoto_sequence_count; frame++)
+    {
+        const struct rawphoto_sequence_record *record = &rawphoto_sequence[frame];
+        DryosDebugMsg(0, 15, "R33 %08x FRAME file=%d job=%08x ack=%08x",
+                      id, record->file, record->job, record->ack_timer);
+        DryosDebugMsg(0, 15, "R33 %08x LOSSLESS status=%08x qty=%08x",
+                      id, record->status, record->quantity);
+        DryosDebugMsg(0, 15, "R33 %08x BAYER rc=%d file=%d pitch=%d",
+                      id, record->bayer_result, record->file, RAWPHOTO_BAYER_PITCH);
+        if (record->bayer_result == 1)
+        {
+            for (unsigned i = 0; i < COUNT(rawphoto_region_xy); i++)
+                for (unsigned row = 0; row < RAWPHOTO_BAYER_ROWS; row++)
+                {
+                    const uint8_t *packed = record->bayer +
+                        (i * RAWPHOTO_BAYER_ROWS + row) * RAWPHOTO_BAYER_ROW_BYTES;
+                    char text[RAWPHOTO_BAYER_ROW_BYTES * 2 + 1];
+                    for (unsigned j = 0; j < RAWPHOTO_BAYER_ROW_BYTES; j++)
+                    {
+                        text[j * 2] = hex[packed[j] >> 4];
+                        text[j * 2 + 1] = hex[packed[j] & 15];
+                    }
+                    text[sizeof(text) - 1] = 0;
+                    DryosDebugMsg(0, 15, "R33 %08x BAYER x=%d y=%d %s",
+                                  id, rawphoto_region_xy[i][0],
+                                  rawphoto_region_xy[i][1] + row, text);
+                }
+        }
+        DryosDebugMsg(0, 15, "R33 %08x BENCH rows=%d copy_us=%d copy_at=%08x",
+                      id, (int)record->rows, (int)record->copy_elapsed, record->copy_start);
+        DryosDebugMsg(0, 15, "R33 %08x BENCH done=%d green_p50=%d cpu_us=%d",
+                      id, record->photometry_done, (int)record->median,
+                      (int)record->worker_elapsed);
+        DryosDebugMsg(0, 15, "R33 %08x BENCH worker_at=%08x", id, record->worker_start);
+        DryosDebugMsg(0, 15, "R33 %08x EV black=%d correction=%d",
+                      id, (int)record->black_level, record->ev_x100000);
+        DryosDebugMsg(0, 15, "R33 %08x XMP rc=%d bytes=%d us=%d",
+                      id, record->sidecar_result, (int)record->sidecar_bytes,
+                      (int)record->sidecar_elapsed);
+        DryosDebugMsg(0, 15, "R33 %08x XMP start=%08x export=%d",
+                      id, record->sidecar_at, record->via_export);
+        DryosDebugMsg(0, 15, "R33 %08x FIO queued=%08x check=%d create=%d",
+                      id, record->queued_at, (int)record->check_us, (int)record->create_us);
+        DryosDebugMsg(0, 15, "R33 %08x FIO write=%d close=%d",
+                      id, (int)record->write_us, (int)record->close_us);
+    }
+}
+
+static int rawphoto_check_sidecar_path(const struct card_info *card, unsigned id)
+{
+    char path[80];
+    snprintf(path, sizeof(path), "%s:/ML/LOGS/T%07X.TST", card->drive_letter,
+             id & 0x0FFFFFFFu);
+    if (is_file(path))
+        return -1;
+
+    FILE *out = FIO_CreateFile(path);
+    if (!out)
+        return -2;
+    char probe[] = "R33";
+    int written = FIO_WriteFile(out, probe, sizeof(probe) - 1);
+    FIO_CloseFile(out);
+
+    uint32_t size = 0;
+    int checked = FIO_GetFileSize(path, &size);
+    int removed = FIO_RemoveFile(path);
+    return written == sizeof(probe) - 1 && !checked &&
+           size == sizeof(probe) - 1 && !removed ? 1 : -3;
+}
+
+static void rawphoto_arm(int unused)
+{
+    (void) unused;
+    if (!rawphoto_lock())
+        return;
+
+    if (rawphoto_log.logger)
+    {
+        give_semaphore(rawphoto_log_sem);
+        NotifyBox(3000, "R33 already armed or restore pending");
+        return;
+    }
+
+    uintptr_t state = rawphoto_logger();
+    int original = rawphoto_store_level(state);
+    struct card_info *card = get_shooting_card();
+    if (original < 0 || !card)
+    {
+        give_semaphore(rawphoto_log_sem);
+        NotifyBox(5000, "R33 logger or shooting card unavailable");
+        return;
+    }
+
+    if (__atomic_load_n(&rawphoto_ack_state, __ATOMIC_ACQUIRE) == RAWPHOTO_ACK_WRITING ||
+        __atomic_load_n(&rawphoto_lossless_state, __ATOMIC_ACQUIRE) == RAWPHOTO_ACK_WRITING ||
+        !rawphoto_install_mocom())
+    {
+        give_semaphore(rawphoto_log_sem);
+        NotifyBox(5000, "R33 MOCom guard failed");
+        return;
+    }
+
+    if (!rawphoto_prepare_writer())
+    {
+        give_semaphore(rawphoto_log_sem);
+        NotifyBox(5000, "R33 XMP worker unavailable or still busy");
+        return;
+    }
+    unsigned id = (unsigned)get_ms_clock();
+    int fio_probe = rawphoto_check_sidecar_path(card, id);
+    DryosDebugMsg(0, 15, "R33 %08x FIO probe=%d drive=%s", id, fio_probe, card->drive_letter);
+    if (fio_probe != 1)
+    {
+        give_semaphore(rawphoto_log_sem);
+        NotifyBox(6000, "R33 XMP test failed (%d)", fio_probe);
+        return;
+    }
+
+    rawphoto_log.logger = state;
+    rawphoto_log.id = id;
+    rawphoto_log.card = card;
+    rawphoto_log.file_before = card->file_number;
+    rawphoto_log.original = original;
+    rawphoto_log.arm_rc = 0;
+    rawphoto_log.idle.valid = 0;
+    rawphoto_log.review.valid = 0;
+    rawphoto_log.change_count = 0;
+    rawphoto_log.dropped_changes = 0;
+    memset(&rawphoto_log.mpu, 0, sizeof(rawphoto_log.mpu));
+    rawphoto_log.terminal_timer = 0;
+    memset(&rawphoto_log.mocom_idle, 0, sizeof(rawphoto_log.mocom_idle));
+    memset(&rawphoto_log.mocom_review, 0, sizeof(rawphoto_log.mocom_review));
+
+    int target = MIN(original, RAWPHOTO_STORE_LEVEL);
+    if (target != original)
+        rawphoto_log.arm_rc = call("dmstore", RAWPHOTO_CLASS_SHTSS, target);
+    rawphoto_log.armed = rawphoto_store_level(state);
+    if (rawphoto_log.armed != target)
+    {
+        int restored = rawphoto_restore("ARM_FAIL", rawphoto_log.file_before);
+        give_semaphore(rawphoto_log_sem);
+        if (restored)
+            NotifyBox(5000, "R33 %08x arm failed, restored", id);
+        return;
+    }
+
+    rawphoto_sequence_count = 0;
+    rawphoto_writer_peak = 0;
+    __atomic_store_n(&rawphoto_writer_published, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&rawphoto_writer_done, 0, __ATOMIC_RELEASE);
+    rawphoto_init_grid_positions();
+    rawphoto_sequence_last_file = rawphoto_log.file_before;
+    rawphoto_arm_next_frame();
+    DryosDebugMsg(0, 15, "R33 %08x ARM A5 orig=%d armed=%d file=%d",
+                  id, original, rawphoto_log.armed, rawphoto_log.file_before);
+    NotifyBox(4000, "R33 %08x armed for 10 shots, 60s", id);
+    give_semaphore(rawphoto_log_sem);
+
+    for (;;)
+    {
+        msleep(5);
+        if (!rawphoto_lock())
+            return;
+
+        int pending = rawphoto_log.logger && rawphoto_log.id == id;
+        if (!pending)
+        {
+            give_semaphore(rawphoto_log_sem);
+            return;
+        }
+
+        if ((unsigned)get_ms_clock() - id >= RAWPHOTO_TIMEOUT_MS)
+        {
+            int restored = rawphoto_restore("TIMEOUT", rawphoto_log.card->file_number);
+            give_semaphore(rawphoto_log_sem);
+            if (restored)
+                NotifyBox(5000, "R33 %08x timeout, restored", id);
+            return;
+        }
+        int gui = gui_state;
+        int file_number = rawphoto_log.card->file_number;
+        rawphoto_collect_frame(file_number, 1);
+        int baseline = !rawphoto_log.idle.valid && gui == GUISTATE_IDLE && !lv &&
+                       !gui_menu_shown() && file_number == rawphoto_log.file_before;
+        if (baseline || (rawphoto_log.idle.valid && !rawphoto_log.review.valid))
+        {
+            struct rawphoto_writer_sample sample = {
+                .timestamp = (unsigned)get_ms_clock(),
+                .address_word = *(const volatile uint32_t *)RAWPHOTO_WRITER22_ADDR,
+                .file_number = file_number,
+                .valid = 1,
+            };
+
+            if (baseline)
+            {
+                rawphoto_log.idle = sample;
+                rawphoto_snapshot_mocom(&rawphoto_log.mocom_idle);
+            }
+            else if (sample.address_word != rawphoto_log.last_word)
+            {
+                if (rawphoto_log.change_count < RAWPHOTO_WRITER22_CHANGES)
+                    rawphoto_log.changes[rawphoto_log.change_count++] = sample;
+                else
+                    rawphoto_log.dropped_changes++;
+            }
+
+            if (!rawphoto_log.mpu.terminal.valid && rawphoto_log.change_count >= 2 &&
+                rawphoto_log.changes[0].address_word != 0 &&
+                sample.file_number == rawphoto_log.changes[0].file_number &&
+                sample.address_word - rawphoto_log.changes[0].address_word ==
+                    RAWPHOTO_WRITER22_DELTA)
+            {
+                rawphoto_log.terminal_timer = rawphoto_usec_timer();
+                rawphoto_log.mpu.terminal = sample;
+                rawphoto_snapshot_mpu(&rawphoto_log.mpu);
+            }
+
+            if (!baseline && gui == GUISTATE_QR)
+            {
+                rawphoto_log.review = sample;
+                rawphoto_snapshot_mocom(&rawphoto_log.mocom_review);
+            }
+            rawphoto_log.last_word = sample.address_word;
+        }
+        give_semaphore(rawphoto_log_sem);
+    }
+}
+
+static void rawphoto_cancel(int unused)
+{
+    (void) unused;
+    if (!rawphoto_lock())
+        return;
+
+    unsigned id = rawphoto_log.id;
+    int pending = rawphoto_log.logger != 0;
+    int restored = pending && rawphoto_restore("CANCEL", rawphoto_log.card->file_number);
+    give_semaphore(rawphoto_log_sem);
+    if (restored)
+        NotifyBox(5000, "R33 %08x cancelled, restored", id);
+    else if (!pending)
+        NotifyBox(3000, "R33 idle");
+}
+
+static void rawphoto_export(int unused)
+{
+    (void) unused;
+    if (!rawphoto_lock())
+        return;
+
+    unsigned id = rawphoto_log.id;
+    struct card_info *card = get_shooting_card();
+    if (!rawphoto_log.logger || !card || card != rawphoto_log.card ||
+        card->file_number == rawphoto_log.file_before)
+    {
+        give_semaphore(rawphoto_log_sem);
+        NotifyBox(5000, "R33 requires an armed shot on the same card");
+        return;
+    }
+
+    rawphoto_collect_frame(card->file_number, 0);
+    rawphoto_disarm_ack();
+    const uint32_t drain_start = rawphoto_usec_timer();
+    while (__atomic_load_n(&rawphoto_writer_done, __ATOMIC_ACQUIRE) < rawphoto_sequence_count)
+    {
+        if (rawphoto_usec_timer() - drain_start >= 20000000u)
+        {
+            give_semaphore(rawphoto_log_sem);
+            NotifyBox(5000, "R33 XMP pending, retry export");
+            return;
+        }
+        msleep(20);
+    }
+    if (!rawphoto_restore("EXPORT", card->file_number))
+    {
+        give_semaphore(rawphoto_log_sem);
+        return;
+    }
+
+    DryosDebugMsg(0, 15, "R33 %08x WR33 idle valid=%d ms=%08x file=%d word=%08x",
+                  id, rawphoto_log.idle.valid, rawphoto_log.idle.timestamp,
+                  rawphoto_log.idle.file_number, rawphoto_log.idle.address_word);
+    DryosDebugMsg(0, 15, "R33 %08x WR33 QR valid=%d ms=%08x file=%d word=%08x",
+                  id, rawphoto_log.review.valid, rawphoto_log.review.timestamp,
+                  rawphoto_log.review.file_number, rawphoto_log.review.address_word);
+    DryosDebugMsg(0, 15, "R33 %08x WR33 timeline count=%d dropped=%d",
+                  id, (int)rawphoto_log.change_count, (int)rawphoto_log.dropped_changes);
+    for (unsigned i = 0; i < rawphoto_log.change_count; i++)
+    {
+        const struct rawphoto_writer_sample *sample = &rawphoto_log.changes[i];
+        DryosDebugMsg(0, 15, "R33 %08x WR33 change=%d ms=%08x file=%d word=%08x",
+                      id, (int)i, sample->timestamp, sample->file_number,
+                      sample->address_word);
+    }
+    const struct rawphoto_mpu_snapshot *mpu = &rawphoto_log.mpu;
+    DryosDebugMsg(0, 15, "R33 %08x MPU terminal=%d ms=%08x file=%d word=%08x",
+                  id, mpu->terminal.valid, mpu->terminal.timestamp,
+                  mpu->terminal.file_number, mpu->terminal.address_word);
+    if (mpu->terminal.valid)
+    {
+        DryosDebugMsg(0, 15, "R33 %08x CPU midr=%08x mpidr=%08x cpsr=%08x",
+                      id, mpu->midr, mpu->mpidr, mpu->cpsr);
+        DryosDebugMsg(0, 15, "R33 %08x MPU sctlr=%08x mpuir=%08x count=%d",
+                      id, mpu->sctlr, mpu->mpuir, (int)mpu->count);
+        for (unsigned i = 0; i < mpu->count; i++)
+        {
+            const struct rawphoto_mpu_region *region = &mpu->region[i];
+            DryosDebugMsg(0, 15, "R33 %08x MPU region=%d base=%08x size=%08x access=%08x",
+                          id, (int)i, region->base, region->size, region->access);
+        }
+    }
+    struct rawphoto_mocom_snapshot mocom_export = {0};
+    rawphoto_snapshot_mocom(&mocom_export);
+    rawphoto_log_mocom(id, "idle", &rawphoto_log.mocom_idle);
+    rawphoto_log_mocom(id, "QR", &rawphoto_log.mocom_review);
+    rawphoto_log_mocom(id, "export", &mocom_export);
+    unsigned ack_state = __atomic_load_n(&rawphoto_ack_state, __ATOMIC_ACQUIRE);
+    DryosDebugMsg(0, 15, "R33 %08x ACK state=%d terminal_us=%08x",
+                  id, (int)ack_state, rawphoto_log.terminal_timer);
+    if (ack_state == RAWPHOTO_ACK_READY)
+    {
+        DryosDebugMsg(0, 15, "R33 %08x ACK us=%08x object=%08x mpidr=%08x cpsr=%08x",
+                      id, rawphoto_ack.timer, rawphoto_ack.payload,
+                      rawphoto_ack.mpidr, rawphoto_ack.cpsr);
+        DryosDebugMsg(0, 15, "R33 %08x CAPC fields=%d dest=%08x valid=%08x writer=%08x",
+                      id, rawphoto_ack.fields_valid, rawphoto_ack.destination,
+                      rawphoto_ack.capture_valid, rawphoto_ack.writer_word);
+    }
+    rawphoto_log_sequence(id);
+    DryosDebugMsg(0, 15, "RAWPHOTO01 R33 MOCOM DUMPF %08x clock=%08x",
+                  id, (unsigned)get_ms_clock());
+    int rc = call("dumpf");
+    NotifyBox(8000, "R33 %08x dumpf rc=%d A5=%d", id, rc, rawphoto_log.original);
+    give_semaphore(rawphoto_log_sem);
+}
+#endif
+
 static struct menu_entry debug_menus[] = {
+#if defined(CONFIG_5D4_133) && defined(CONFIG_RAWPHOTO01_RESEARCH)
+    {
+        .name = "Arm writer 22",
+        .priv = rawphoto_arm,
+        .select = run_in_separate_task,
+        .help = "Benchmark up to ten single RAW shots in 60 seconds.",
+    },
+    {
+        .name = "Export Canon log",
+        .priv = rawphoto_export,
+        .select = run_in_separate_task,
+        .help = "After saving the RAW, restore SHTSS and export the Canon log.",
+    },
+    {
+        .name = "Cancel SHTSS log",
+        .priv = rawphoto_cancel,
+        .select = run_in_separate_task,
+        .help = "Restore the original Canon threshold.",
+    },
+#endif
     MENU_PLACEHOLDER("File Manager"),
 #ifdef CONFIG_HEXDUMP
     {
@@ -1831,6 +3103,11 @@ static void HijackFormatDialogBox_main()
 
 void debug_menu_init()
 {
+#if defined(CONFIG_5D4_133) && defined(CONFIG_RAWPHOTO01_RESEARCH)
+    rawphoto_log_sem = create_named_semaphore("rawphoto_log", SEM_CREATE_UNLOCKED);
+    if ((uintptr_t)rawphoto_log_sem & 1)
+        rawphoto_log_sem = NULL;
+#endif
     #ifdef FEATURE_LV_DISPLAY_PRESETS
     extern struct menu_entry livev_cfg_menus[];
     menu_add( "Prefs", livev_cfg_menus,  1);
