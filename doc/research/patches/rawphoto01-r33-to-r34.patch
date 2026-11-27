@@ -1,0 +1,363 @@
+--- a/src/debug.c
++++ b/src/debug.c
+@@ -987,9 +987,9 @@
+ static void rawphoto_log_mocom(unsigned id, const char *stage,
+                                const struct rawphoto_mocom_snapshot *snapshot)
+ {
+-    DryosDebugMsg(0, 15, "R33 %08x MOCom %s valid=%d ms=%08x row=%d",
++    DryosDebugMsg(0, 15, "R34 %08x MOCom %s valid=%d ms=%08x row=%d",
+                   id, stage, snapshot->valid, snapshot->timestamp, (int)snapshot->row);
+-    DryosDebugMsg(0, 15, "R33 %08x MOCom %s cb=%08x ctx=%08x table=%08x",
++    DryosDebugMsg(0, 15, "R34 %08x MOCom %s cb=%08x ctx=%08x table=%08x",
+                   id, stage, snapshot->callback, snapshot->context, snapshot->table);
+ }
+ 
+@@ -1548,16 +1548,16 @@
+         restore_rc = call("dmstore", RAWPHOTO_CLASS_SHTSS, rawphoto_log.original);
+ 
+     int restored = rawphoto_store_level(rawphoto_log.logger);
+-    DryosDebugMsg(0, 15, "R33 %08x %s A5 orig=%d arm=%d pre=%d restored=%d",
++    DryosDebugMsg(0, 15, "R34 %08x %s A5 orig=%d arm=%d pre=%d restored=%d",
+                   rawphoto_log.id, reason, rawphoto_log.original,
+                   rawphoto_log.armed, before, restored);
+-    DryosDebugMsg(0, 15, "R33 %08x dmstore arm_rc=%d restore_rc=%d files=%d/%d",
++    DryosDebugMsg(0, 15, "R34 %08x dmstore arm_rc=%d restore_rc=%d files=%d/%d",
+                   rawphoto_log.id, rawphoto_log.arm_rc, restore_rc,
+                   rawphoto_log.file_before, file_after);
+ 
+     if (restored != rawphoto_log.original)
+     {
+-        NotifyBox(8000, "R33 %08x restore failed (%d/%d)", rawphoto_log.id,
++        NotifyBox(8000, "R34 %08x restore failed (%d/%d)", rawphoto_log.id,
+                   rawphoto_log.original, restored);
+         return 0;
+     }
+@@ -1609,6 +1609,8 @@
+ static unsigned rawphoto_writer_published;
+ static unsigned rawphoto_writer_done;
+ static unsigned rawphoto_writer_peak;
++static uint32_t rawphoto_writer_hold_start;
++static uint32_t rawphoto_writer_hold_end;
+ 
+ static void rawphoto_arm_next_frame(void)
+ {
+@@ -1717,6 +1719,13 @@
+             if (done >= count)
+                 break;
+ 
++            if (done == 0)
++            {
++                /* Exercise backlog across one 2 s shot interval, outside FIO. */
++                rawphoto_writer_hold_start = rawphoto_usec_timer();
++                msleep(2700);
++                rawphoto_writer_hold_end = rawphoto_usec_timer();
++            }
+             rawphoto_benchmark_sidecar(&rawphoto_sequence[done]);
+             __atomic_store_n(&rawphoto_writer_done, done + 1, __ATOMIC_RELEASE);
+         }
+@@ -1726,12 +1735,12 @@
+ static int rawphoto_prepare_writer(void)
+ {
+     if (!rawphoto_writer_sem)
+-        rawphoto_writer_sem = create_named_semaphore("r33_xmp", SEM_CREATE_LOCKED);
++        rawphoto_writer_sem = create_named_semaphore("r34_xmp", SEM_CREATE_LOCKED);
+     if (!rawphoto_writer_sem)
+         return 0;
+     if (!rawphoto_writer_started)
+     {
+-        uint32_t task = task_create("r33_sidecar", 0x1B, 0x2000,
++        uint32_t task = task_create("r34_sidecar", 0x1B, 0x2000,
+                                     rawphoto_sidecar_task, NULL);
+         if (!task || task == UINT32_MAX || (task & 1u))
+             return 0;
+@@ -1791,20 +1800,22 @@
+ static void rawphoto_log_sequence(unsigned id)
+ {
+     static const char hex[] = "0123456789abcdef";
+-    DryosDebugMsg(0, 15, "R33 %08x SEQ count=%d",
++    DryosDebugMsg(0, 15, "R34 %08x SEQ count=%d",
+                   id, (int)rawphoto_sequence_count);
+-    DryosDebugMsg(0, 15, "R33 %08x QUEUE peak=%d done=%d cap=%d",
++    DryosDebugMsg(0, 15, "R34 %08x QUEUE peak=%d done=%d cap=%d",
+                   id, (int)rawphoto_writer_peak,
+                   (int)__atomic_load_n(&rawphoto_writer_done, __ATOMIC_ACQUIRE),
+                   (int)RAWPHOTO_SEQUENCE_SHOTS);
++    DryosDebugMsg(0, 15, "R34 %08x HOLD start=%08x end=%08x",
++                  id, rawphoto_writer_hold_start, rawphoto_writer_hold_end);
+     for (unsigned frame = 0; frame < rawphoto_sequence_count; frame++)
+     {
+         const struct rawphoto_sequence_record *record = &rawphoto_sequence[frame];
+-        DryosDebugMsg(0, 15, "R33 %08x FRAME file=%d job=%08x ack=%08x",
++        DryosDebugMsg(0, 15, "R34 %08x FRAME file=%d job=%08x ack=%08x",
+                       id, record->file, record->job, record->ack_timer);
+-        DryosDebugMsg(0, 15, "R33 %08x LOSSLESS status=%08x qty=%08x",
++        DryosDebugMsg(0, 15, "R34 %08x LOSSLESS status=%08x qty=%08x",
+                       id, record->status, record->quantity);
+-        DryosDebugMsg(0, 15, "R33 %08x BAYER rc=%d file=%d pitch=%d",
++        DryosDebugMsg(0, 15, "R34 %08x BAYER rc=%d file=%d pitch=%d",
+                       id, record->bayer_result, record->file, RAWPHOTO_BAYER_PITCH);
+         if (record->bayer_result == 1)
+         {
+@@ -1820,27 +1831,27 @@
+                         text[j * 2 + 1] = hex[packed[j] & 15];
+                     }
+                     text[sizeof(text) - 1] = 0;
+-                    DryosDebugMsg(0, 15, "R33 %08x BAYER x=%d y=%d %s",
++                    DryosDebugMsg(0, 15, "R34 %08x BAYER x=%d y=%d %s",
+                                   id, rawphoto_region_xy[i][0],
+                                   rawphoto_region_xy[i][1] + row, text);
+                 }
+         }
+-        DryosDebugMsg(0, 15, "R33 %08x BENCH rows=%d copy_us=%d copy_at=%08x",
++        DryosDebugMsg(0, 15, "R34 %08x BENCH rows=%d copy_us=%d copy_at=%08x",
+                       id, (int)record->rows, (int)record->copy_elapsed, record->copy_start);
+-        DryosDebugMsg(0, 15, "R33 %08x BENCH done=%d green_p50=%d cpu_us=%d",
++        DryosDebugMsg(0, 15, "R34 %08x BENCH done=%d green_p50=%d cpu_us=%d",
+                       id, record->photometry_done, (int)record->median,
+                       (int)record->worker_elapsed);
+-        DryosDebugMsg(0, 15, "R33 %08x BENCH worker_at=%08x", id, record->worker_start);
+-        DryosDebugMsg(0, 15, "R33 %08x EV black=%d correction=%d",
++        DryosDebugMsg(0, 15, "R34 %08x BENCH worker_at=%08x", id, record->worker_start);
++        DryosDebugMsg(0, 15, "R34 %08x EV black=%d correction=%d",
+                       id, (int)record->black_level, record->ev_x100000);
+-        DryosDebugMsg(0, 15, "R33 %08x XMP rc=%d bytes=%d us=%d",
++        DryosDebugMsg(0, 15, "R34 %08x XMP rc=%d bytes=%d us=%d",
+                       id, record->sidecar_result, (int)record->sidecar_bytes,
+                       (int)record->sidecar_elapsed);
+-        DryosDebugMsg(0, 15, "R33 %08x XMP start=%08x export=%d",
++        DryosDebugMsg(0, 15, "R34 %08x XMP start=%08x export=%d",
+                       id, record->sidecar_at, record->via_export);
+-        DryosDebugMsg(0, 15, "R33 %08x FIO queued=%08x check=%d create=%d",
++        DryosDebugMsg(0, 15, "R34 %08x FIO queued=%08x check=%d create=%d",
+                       id, record->queued_at, (int)record->check_us, (int)record->create_us);
+-        DryosDebugMsg(0, 15, "R33 %08x FIO write=%d close=%d",
++        DryosDebugMsg(0, 15, "R34 %08x FIO write=%d close=%d",
+                       id, (int)record->write_us, (int)record->close_us);
+     }
+ }
+@@ -1876,7 +1887,7 @@
+     if (rawphoto_log.logger)
+     {
+         give_semaphore(rawphoto_log_sem);
+-        NotifyBox(3000, "R33 already armed or restore pending");
++        NotifyBox(3000, "R34 already armed or restore pending");
+         return;
+     }
+ 
+@@ -1886,7 +1897,7 @@
+     if (original < 0 || !card)
+     {
+         give_semaphore(rawphoto_log_sem);
+-        NotifyBox(5000, "R33 logger or shooting card unavailable");
++        NotifyBox(5000, "R34 logger or shooting card unavailable");
+         return;
+     }
+ 
+@@ -1895,23 +1906,23 @@
+         !rawphoto_install_mocom())
+     {
+         give_semaphore(rawphoto_log_sem);
+-        NotifyBox(5000, "R33 MOCom guard failed");
++        NotifyBox(5000, "R34 MOCom guard failed");
+         return;
+     }
+ 
+     if (!rawphoto_prepare_writer())
+     {
+         give_semaphore(rawphoto_log_sem);
+-        NotifyBox(5000, "R33 XMP worker unavailable or still busy");
++        NotifyBox(5000, "R34 XMP worker unavailable or still busy");
+         return;
+     }
+     unsigned id = (unsigned)get_ms_clock();
+     int fio_probe = rawphoto_check_sidecar_path(card, id);
+-    DryosDebugMsg(0, 15, "R33 %08x FIO probe=%d drive=%s", id, fio_probe, card->drive_letter);
++    DryosDebugMsg(0, 15, "R34 %08x FIO probe=%d drive=%s", id, fio_probe, card->drive_letter);
+     if (fio_probe != 1)
+     {
+         give_semaphore(rawphoto_log_sem);
+-        NotifyBox(6000, "R33 XMP test failed (%d)", fio_probe);
++        NotifyBox(6000, "R34 XMP test failed (%d)", fio_probe);
+         return;
+     }
+ 
+@@ -1939,20 +1950,22 @@
+         int restored = rawphoto_restore("ARM_FAIL", rawphoto_log.file_before);
+         give_semaphore(rawphoto_log_sem);
+         if (restored)
+-            NotifyBox(5000, "R33 %08x arm failed, restored", id);
++            NotifyBox(5000, "R34 %08x arm failed, restored", id);
+         return;
+     }
+ 
+     rawphoto_sequence_count = 0;
+     rawphoto_writer_peak = 0;
++    rawphoto_writer_hold_start = 0;
++    rawphoto_writer_hold_end = 0;
+     __atomic_store_n(&rawphoto_writer_published, 0, __ATOMIC_RELEASE);
+     __atomic_store_n(&rawphoto_writer_done, 0, __ATOMIC_RELEASE);
+     rawphoto_init_grid_positions();
+     rawphoto_sequence_last_file = rawphoto_log.file_before;
+     rawphoto_arm_next_frame();
+-    DryosDebugMsg(0, 15, "R33 %08x ARM A5 orig=%d armed=%d file=%d",
++    DryosDebugMsg(0, 15, "R34 %08x ARM A5 orig=%d armed=%d file=%d",
+                   id, original, rawphoto_log.armed, rawphoto_log.file_before);
+-    NotifyBox(4000, "R33 %08x armed for 10 shots, 60s", id);
++    NotifyBox(4000, "R34 %08x armed for 10 shots, 60s", id);
+     give_semaphore(rawphoto_log_sem);
+ 
+     for (;;)
+@@ -1973,7 +1986,7 @@
+             int restored = rawphoto_restore("TIMEOUT", rawphoto_log.card->file_number);
+             give_semaphore(rawphoto_log_sem);
+             if (restored)
+-                NotifyBox(5000, "R33 %08x timeout, restored", id);
++                NotifyBox(5000, "R34 %08x timeout, restored", id);
+             return;
+         }
+         int gui = gui_state;
+@@ -2036,9 +2049,9 @@
+     int restored = pending && rawphoto_restore("CANCEL", rawphoto_log.card->file_number);
+     give_semaphore(rawphoto_log_sem);
+     if (restored)
+-        NotifyBox(5000, "R33 %08x cancelled, restored", id);
++        NotifyBox(5000, "R34 %08x cancelled, restored", id);
+     else if (!pending)
+-        NotifyBox(3000, "R33 idle");
++        NotifyBox(3000, "R34 idle");
+ }
+ 
+ static void rawphoto_export(int unused)
+@@ -2053,7 +2066,7 @@
+         card->file_number == rawphoto_log.file_before)
+     {
+         give_semaphore(rawphoto_log_sem);
+-        NotifyBox(5000, "R33 requires an armed shot on the same card");
++        NotifyBox(5000, "R34 requires an armed shot on the same card");
+         return;
+     }
+ 
+@@ -2065,7 +2078,7 @@
+         if (rawphoto_usec_timer() - drain_start >= 20000000u)
+         {
+             give_semaphore(rawphoto_log_sem);
+-            NotifyBox(5000, "R33 XMP pending, retry export");
++            NotifyBox(5000, "R34 XMP pending, retry export");
+             return;
+         }
+         msleep(20);
+@@ -2076,35 +2089,35 @@
+         return;
+     }
+ 
+-    DryosDebugMsg(0, 15, "R33 %08x WR33 idle valid=%d ms=%08x file=%d word=%08x",
++    DryosDebugMsg(0, 15, "R34 %08x WR34 idle valid=%d ms=%08x file=%d word=%08x",
+                   id, rawphoto_log.idle.valid, rawphoto_log.idle.timestamp,
+                   rawphoto_log.idle.file_number, rawphoto_log.idle.address_word);
+-    DryosDebugMsg(0, 15, "R33 %08x WR33 QR valid=%d ms=%08x file=%d word=%08x",
++    DryosDebugMsg(0, 15, "R34 %08x WR34 QR valid=%d ms=%08x file=%d word=%08x",
+                   id, rawphoto_log.review.valid, rawphoto_log.review.timestamp,
+                   rawphoto_log.review.file_number, rawphoto_log.review.address_word);
+-    DryosDebugMsg(0, 15, "R33 %08x WR33 timeline count=%d dropped=%d",
++    DryosDebugMsg(0, 15, "R34 %08x WR34 timeline count=%d dropped=%d",
+                   id, (int)rawphoto_log.change_count, (int)rawphoto_log.dropped_changes);
+     for (unsigned i = 0; i < rawphoto_log.change_count; i++)
+     {
+         const struct rawphoto_writer_sample *sample = &rawphoto_log.changes[i];
+-        DryosDebugMsg(0, 15, "R33 %08x WR33 change=%d ms=%08x file=%d word=%08x",
++        DryosDebugMsg(0, 15, "R34 %08x WR34 change=%d ms=%08x file=%d word=%08x",
+                       id, (int)i, sample->timestamp, sample->file_number,
+                       sample->address_word);
+     }
+     const struct rawphoto_mpu_snapshot *mpu = &rawphoto_log.mpu;
+-    DryosDebugMsg(0, 15, "R33 %08x MPU terminal=%d ms=%08x file=%d word=%08x",
++    DryosDebugMsg(0, 15, "R34 %08x MPU terminal=%d ms=%08x file=%d word=%08x",
+                   id, mpu->terminal.valid, mpu->terminal.timestamp,
+                   mpu->terminal.file_number, mpu->terminal.address_word);
+     if (mpu->terminal.valid)
+     {
+-        DryosDebugMsg(0, 15, "R33 %08x CPU midr=%08x mpidr=%08x cpsr=%08x",
++        DryosDebugMsg(0, 15, "R34 %08x CPU midr=%08x mpidr=%08x cpsr=%08x",
+                       id, mpu->midr, mpu->mpidr, mpu->cpsr);
+-        DryosDebugMsg(0, 15, "R33 %08x MPU sctlr=%08x mpuir=%08x count=%d",
++        DryosDebugMsg(0, 15, "R34 %08x MPU sctlr=%08x mpuir=%08x count=%d",
+                       id, mpu->sctlr, mpu->mpuir, (int)mpu->count);
+         for (unsigned i = 0; i < mpu->count; i++)
+         {
+             const struct rawphoto_mpu_region *region = &mpu->region[i];
+-            DryosDebugMsg(0, 15, "R33 %08x MPU region=%d base=%08x size=%08x access=%08x",
++            DryosDebugMsg(0, 15, "R34 %08x MPU region=%d base=%08x size=%08x access=%08x",
+                           id, (int)i, region->base, region->size, region->access);
+         }
+     }
+@@ -2114,22 +2127,22 @@
+     rawphoto_log_mocom(id, "QR", &rawphoto_log.mocom_review);
+     rawphoto_log_mocom(id, "export", &mocom_export);
+     unsigned ack_state = __atomic_load_n(&rawphoto_ack_state, __ATOMIC_ACQUIRE);
+-    DryosDebugMsg(0, 15, "R33 %08x ACK state=%d terminal_us=%08x",
++    DryosDebugMsg(0, 15, "R34 %08x ACK state=%d terminal_us=%08x",
+                   id, (int)ack_state, rawphoto_log.terminal_timer);
+     if (ack_state == RAWPHOTO_ACK_READY)
+     {
+-        DryosDebugMsg(0, 15, "R33 %08x ACK us=%08x object=%08x mpidr=%08x cpsr=%08x",
++        DryosDebugMsg(0, 15, "R34 %08x ACK us=%08x object=%08x mpidr=%08x cpsr=%08x",
+                       id, rawphoto_ack.timer, rawphoto_ack.payload,
+                       rawphoto_ack.mpidr, rawphoto_ack.cpsr);
+-        DryosDebugMsg(0, 15, "R33 %08x CAPC fields=%d dest=%08x valid=%08x writer=%08x",
++        DryosDebugMsg(0, 15, "R34 %08x CAPC fields=%d dest=%08x valid=%08x writer=%08x",
+                       id, rawphoto_ack.fields_valid, rawphoto_ack.destination,
+                       rawphoto_ack.capture_valid, rawphoto_ack.writer_word);
+     }
+     rawphoto_log_sequence(id);
+-    DryosDebugMsg(0, 15, "RAWPHOTO01 R33 MOCOM DUMPF %08x clock=%08x",
++    DryosDebugMsg(0, 15, "RAWPHOTO01 R34 MOCOM DUMPF %08x clock=%08x",
+                   id, (unsigned)get_ms_clock());
+     int rc = call("dumpf");
+-    NotifyBox(8000, "R33 %08x dumpf rc=%d A5=%d", id, rc, rawphoto_log.original);
++    NotifyBox(8000, "R34 %08x dumpf rc=%d A5=%d", id, rc, rawphoto_log.original);
+     give_semaphore(rawphoto_log_sem);
+ }
+ #endif
+--- a/src/zebra.c
++++ b/src/zebra.c
+@@ -7013,6 +7013,7 @@
+ 
+     gd5d4_g1_dumped = 1;
+ 
++#if GD5D4_G10R_DIAG_FIO
+     FILE *r54_file =
+         FIO_CreateFileOrAppend("ML/LOGS/Z31YG1.TXT");
+ 
+@@ -7032,6 +7033,7 @@
+         FIO_CloseFile(r54_file);
+     }
+ 
++#endif
+     gd5d4_g1_session = 0;
+     return;
+ #else
+@@ -12657,6 +12659,8 @@
+ 
+ static void gd5d4_g04_export_rejection(void)
+ {
++    if (!GD5D4_G10R_DIAG_FIO) return;
++
+     uint32_t seq = gd5d4_g10q_seq;
+     if (!seq || (seq & 1U) || seq == gd5d4_g10q_dump_seq || gui_menu_shown()) return;
+     struct gd5d4_g10q_snapshot d = gd5d4_g10q_last;
+@@ -14766,11 +14770,10 @@
+     menu_add( "Debug", livev_dbg_menus, COUNT(livev_dbg_menus) );
+ 
+ #if defined(CONFIG_5D4) && defined(FEATURE_HISTOGRAM) && defined(FEATURE_WAVEFORM)
+-    menu_add(
+-        "Debug",
+-        gd5d4_r24c_menus,
+-        COUNT(gd5d4_r24c_menus)
+-    );
++    /* The legacy probes include the only arm controls for R26R/R26W. */
++    const int register_legacy_debug = 0;
++    if (register_legacy_debug)
++        menu_add("Debug", gd5d4_r24c_menus, COUNT(gd5d4_r24c_menus));
+ #endif
+     //~ menu_add( "Movie", movie_menus, COUNT(movie_menus) );
+     //~ menu_add( "Config", cfg_menus, COUNT(cfg_menus) );
