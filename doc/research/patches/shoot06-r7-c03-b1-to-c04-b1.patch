@@ -1,0 +1,268 @@
+--- a/src/debug.c
++++ b/src/debug.c
+@@ -1492,10 +1492,17 @@
+                                 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+ }
+ 
++enum rawphoto_session_state
++{
++    RAWPHOTO_SESSION_OFF = 0,
++    RAWPHOTO_SESSION_ACTIVE,
++    RAWPHOTO_SESSION_STOPPING,
++};
++
+ static struct semaphore *rawphoto_log_sem;
+ static struct
+ {
+-    int active; /* Protected by rawphoto_log_sem. */
++    enum rawphoto_session_state active; /* rawphoto_log_sem */
+     unsigned id;
+     struct card_info *card;
+     int file_before;
+@@ -1511,18 +1518,6 @@
+     struct rawphoto_mocom_snapshot mocom_review;
+ } rawphoto_log;
+ 
+-/* Called only while holding rawphoto_log_sem.
+- * Writer records and session identity remain intact until drained.
+- */
+-static void rawphoto_end_session(const char *reason, int file_after)
+-{
+-    rawphoto_disarm_ack();
+-    rawphoto_log.active = 0;
+-    DryosDebugMsg(0, 15, "R34 %08x SESSION STOP %s files=%d/%d",
+-                  rawphoto_log.id, reason,
+-                  rawphoto_log.file_before, file_after);
+-}
+-
+ static int rawphoto_lock(void)
+ {
+     return rawphoto_log_sem && take_semaphore(rawphoto_log_sem, 0) == 0;
+@@ -1754,6 +1749,123 @@
+     give_semaphore(rawphoto_writer_sem);
+ }
+ 
++/* C04: stop without rearming or overwriting in-flight records.
++ * Called only by an ML task holding rawphoto_log_sem.
++ * A timeout leaves STOPPING latched until an explicit retry.
++ */
++static int rawphoto_stop_file(void)
++{
++    struct card_info *card = get_shooting_card();
++    return card && card == rawphoto_log.card
++        ? card->file_number : rawphoto_sequence_last_file;
++}
++
++static int rawphoto_stop_session(const char *reason, int file_after,
++                                 int export_ready)
++{
++    rawphoto_log.active = RAWPHOTO_SESSION_STOPPING;
++    rawphoto_disarm_ack();
++
++    DryosDebugMsg(0, 15, "R34 %08x STOPPING %s",
++                  rawphoto_log.id, reason);
++
++    uint32_t start = rawphoto_usec_timer();
++
++    while (
++        __atomic_load_n(&rawphoto_ack_state, __ATOMIC_ACQUIRE)
++            == RAWPHOTO_ACK_WRITING ||
++        __atomic_load_n(&rawphoto_lossless_state, __ATOMIC_ACQUIRE)
++            == RAWPHOTO_ACK_WRITING)
++    {
++        if (rawphoto_usec_timer() - start >= 250000u)
++        {
++            DryosDebugMsg(0, 15, "R34 %08x STOP COPY TIMEOUT",
++                          rawphoto_log.id);
++            return 0;
++        }
++        msleep(5);
++    }
++
++    DryosDebugMsg(0, 15, "R34 %08x STOP COPY QUIESCENT",
++                  rawphoto_log.id);
++
++    /* Export may collect a final complete result.
++     * Cancel and timeout deliberately do not publish new records.
++     */
++    if (export_ready)
++    {
++        struct card_info *card = get_shooting_card();
++        if (!card || card != rawphoto_log.card ||
++            card->file_number != file_after)
++            return 0;
++
++        if (file_after != rawphoto_sequence_last_file)
++        {
++            if (file_after != rawphoto_sequence_last_file + 1 ||
++                rawphoto_sequence_count >= RAWPHOTO_SEQUENCE_SHOTS ||
++                __atomic_load_n(&rawphoto_lossless_state, __ATOMIC_ACQUIRE)
++                    != RAWPHOTO_ACK_READY)
++                return 0;
++
++            rawphoto_collect_frame(file_after, 0);
++
++            if (rawphoto_sequence_last_file != file_after)
++                return 0;
++
++            /* No new capture can claim this disarmed state. */
++            __atomic_store_n(&rawphoto_lossless_state,
++                             RAWPHOTO_ACK_OFF, __ATOMIC_RELEASE);
++        }
++        else if (rawphoto_sequence_count < RAWPHOTO_SEQUENCE_SHOTS &&
++                 __atomic_load_n(&rawphoto_lossless_state, __ATOMIC_ACQUIRE)
++                     == RAWPHOTO_ACK_READY)
++        {
++            /* Completed capture without a new file number yet.
++             * Do not silently associate it with the previous file.
++             */
++            return 0;
++        }
++    }
++
++    start = rawphoto_usec_timer();
++
++    while (__atomic_load_n(&rawphoto_writer_done, __ATOMIC_ACQUIRE)
++                < rawphoto_sequence_count)
++    {
++        if (rawphoto_usec_timer() - start >= 20000000u)
++        {
++            DryosDebugMsg(0, 15, "R34 %08x STOP DRAIN TIMEOUT",
++                          rawphoto_log.id);
++            return 0;
++        }
++        msleep(20);
++    }
++
++    unsigned done = __atomic_load_n(&rawphoto_writer_done,
++                                    __ATOMIC_ACQUIRE);
++    unsigned published = __atomic_load_n(&rawphoto_writer_published,
++                                         __ATOMIC_ACQUIRE);
++
++    if (done != published || published != rawphoto_sequence_count)
++        return 0;
++
++    unsigned failed = 0;
++    for (unsigned i = 0; i < done; i++)
++        if (rawphoto_sequence[i].sidecar_result != 1)
++            failed++;
++
++    DryosDebugMsg(0, 15, "R34 %08x STOP DRAIN done=%d published=%d failed=%d",
++                  rawphoto_log.id, (int)done, (int)published, (int)failed);
++
++    rawphoto_log.active = RAWPHOTO_SESSION_OFF;
++
++    DryosDebugMsg(0, 15, "R34 %08x SESSION STOP %s files=%d/%d",
++                  rawphoto_log.id, reason,
++                  rawphoto_log.file_before, file_after);
++
++    return 1;
++}
++
+ static void rawphoto_log_sequence(unsigned id)
+ {
+     static const char hex[] = "0123456789abcdef";
+@@ -1841,10 +1953,10 @@
+     if (!rawphoto_lock())
+         return;
+ 
+-    if (rawphoto_log.active)
++    if (rawphoto_log.active != RAWPHOTO_SESSION_OFF)
+     {
+         give_semaphore(rawphoto_log_sem);
+-        NotifyBox(3000, "R34 session already active");
++        NotifyBox(3000, "R34 session active or stopping");
+         return;
+     }
+ 
+@@ -1901,7 +2013,7 @@
+     __atomic_store_n(&rawphoto_writer_done, 0, __ATOMIC_RELEASE);
+     rawphoto_init_grid_positions();
+     rawphoto_sequence_last_file = rawphoto_log.file_before;
+-    rawphoto_log.active = 1;
++    rawphoto_log.active = RAWPHOTO_SESSION_ACTIVE;
+     rawphoto_arm_next_frame();
+     DryosDebugMsg(0, 15, "R34 %08x ARM session file=%d",
+                   id, rawphoto_log.file_before);
+@@ -1914,7 +2026,7 @@
+         if (!rawphoto_lock())
+             return;
+ 
+-        int pending = rawphoto_log.active && rawphoto_log.id == id;
++        int pending = rawphoto_log.active == RAWPHOTO_SESSION_ACTIVE && rawphoto_log.id == id;
+         if (!pending)
+         {
+             give_semaphore(rawphoto_log_sem);
+@@ -1923,9 +2035,10 @@
+ 
+         if ((unsigned)get_ms_clock() - id >= RAWPHOTO_TIMEOUT_MS)
+         {
+-            rawphoto_end_session("TIMEOUT", rawphoto_log.card->file_number);
++            int stopped = rawphoto_stop_session("TIMEOUT", rawphoto_stop_file(), 0);
+             give_semaphore(rawphoto_log_sem);
+-            NotifyBox(5000, "R34 %08x session timeout", id);
++            NotifyBox(5000, stopped ? "R34 %08x session timeout" :
++                      "R34 %08x stopping; retry cancel", id);
+             return;
+         }
+         int gui = gui_state;
+@@ -1984,12 +2097,13 @@
+         return;
+ 
+     unsigned id = rawphoto_log.id;
+-    int pending = rawphoto_log.active;
+-    if (pending)
+-        rawphoto_end_session("CANCEL", rawphoto_log.card->file_number);
++    int pending = rawphoto_log.active != RAWPHOTO_SESSION_OFF;
++    int stopped = pending && rawphoto_stop_session("CANCEL", rawphoto_stop_file(), 0);
+     give_semaphore(rawphoto_log_sem);
+-    if (pending)
++    if (stopped)
+         NotifyBox(5000, "R34 %08x session cancelled", id);
++    else if (pending)
++        NotifyBox(5000, "R34 %08x stopping; retry cancel", id);
+     else
+         NotifyBox(3000, "R34 idle");
+ }
+@@ -2010,20 +2124,12 @@
+         return;
+     }
+ 
+-    rawphoto_collect_frame(card->file_number, 0);
+-    rawphoto_disarm_ack();
+-    const uint32_t drain_start = rawphoto_usec_timer();
+-    while (__atomic_load_n(&rawphoto_writer_done, __ATOMIC_ACQUIRE) < rawphoto_sequence_count)
++    if (!rawphoto_stop_session("EXPORT", card->file_number, 1))
+     {
+-        if (rawphoto_usec_timer() - drain_start >= 20000000u)
+-        {
+-            give_semaphore(rawphoto_log_sem);
+-            NotifyBox(5000, "R34 XMP pending, retry export");
+-            return;
+-        }
+-        msleep(20);
++        give_semaphore(rawphoto_log_sem);
++        NotifyBox(5000, "R34 stopping; retry export or cancel");
++        return;
+     }
+-    rawphoto_end_session("EXPORT", card->file_number);
+ 
+     DryosDebugMsg(0, 15, "R34 %08x WR34 idle valid=%d ms=%08x file=%d word=%08x",
+                   id, rawphoto_log.idle.valid, rawphoto_log.idle.timestamp,
+@@ -2095,13 +2201,13 @@
+         .name = "Export Canon log",
+         .priv = rawphoto_export,
+         .select = run_in_separate_task,
+-        .help = "After saving the RAW, restore SHTSS and export the Canon log.",
++        .help = "After saving the RAW, stop and export the Canon log.",
+     },
+     {
+-        .name = "Cancel SHTSS log",
++        .name = "Cancel RAW session",
+         .priv = rawphoto_cancel,
+         .select = run_in_separate_task,
+-        .help = "Restore the original Canon threshold.",
++        .help = "Stop acquisition and drain queued diagnostic XMPs.",
+     },
+ #endif
+     MENU_PLACEHOLDER("File Manager"),
