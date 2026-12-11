@@ -1627,9 +1627,21 @@ static int rawphoto_copy_bayer(void)
     if (rawphoto_ack.writer_word != terminal || rawphoto_lossless.writer_word != terminal)
         return -2;
 
-    if (rawphoto_lossless.stage_mode != 0 || rawphoto_lossless.stage_ec != 7 ||
-        rawphoto_lossless.stage_f0 != 7 || rawphoto_lossless.lossless_stage != 1 ||
-        rawphoto_lossless.phase_done != 0 || rawphoto_lossless.phase_expected != 0x10004u)
+    /* R49: two exact observed capture profiles. */
+    const int raw_jpeg_profile =
+        rawphoto_lossless.stage_ec == 7 &&
+        rawphoto_lossless.stage_f0 == 7 &&
+        rawphoto_lossless.phase_expected == 0x10004u;
+
+    const int raw_only_profile =
+        rawphoto_lossless.stage_ec == 6 &&
+        rawphoto_lossless.stage_f0 == 6 &&
+        rawphoto_lossless.phase_expected == 0x10000u;
+
+    if (rawphoto_lossless.stage_mode != 0 ||
+        rawphoto_lossless.lossless_stage != 1 ||
+        rawphoto_lossless.phase_done != 0 ||
+        !(raw_jpeg_profile || raw_only_profile))
         return -3;
 
     rawphoto_snapshot_mpu(&rawphoto_bayer_mpu);
