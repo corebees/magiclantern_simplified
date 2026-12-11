@@ -1,6 +1,7 @@
 # SHOOT06-RC1: Classic and Adaptive Post Deflicker
 
-Classification: HARDWARE CHECKPOINT, Canon EOS 5D Mark IV FW 1.3.3.
+Fork classification: MAIN MILESTONE (SHOOT06-RC1), Canon EOS 5D Mark IV FW 1.3.3.
+The earlier experimental CLEAN01 candidate was a HARDWARE CHECKPOINT.
 
 The tested experimental candidate is CLEAN01-A01 in
 `/home/corebee/5D4.133-WORKING/SHOOT06-POST-DEFLICKER/artifacts/SHOOT06-CLEAN01-A01-20261210-230505/source`.
@@ -40,7 +41,22 @@ the Low Signal threshold is provisional; real lamp flicker and low-light
 validation are pending; no claim of unlimited memory capacity. Global
 NotifyBox and half-shutter GUI behavior are separate work.
 
-Before pushing this branch: complete a clean fork build, record the exact
-fork source and binary hashes, and repeat the hardware matrix on the new
-binary. Keep logs under the SHOOT06 workcard and in `/tmp`, compare them,
-and record their SHA-256. No tag, release or `main` promotion is proposed.
+Fork build and hardware result, 2026-12-11:
+
+- Built source commit in the isolated WSL clone:
+  `0b12ed50a2d7ef9d24db80c234c8aa04393425b0`;
+  tree: `5e274c467a496607cb7c7663385d2a8935240446`.
+- WSL build PASS; `autoexec.bin` 266400 bytes, SHA-256
+  `aaf7023d45516fbf399ac0af6a922758b1569248c2fc923bab9712ea8269f5bf`.
+- The user installed this binary on the 5D IV and reported three shots
+  across Classic and Adaptive plus regression checks, with no freeze,
+  Err70 or other observed bug. Per-mode shot counts and XMP counts were
+  not recorded.
+- RTC, shutdown behavior and new Canon LOG counts have no explicit audit
+  for this fork binary. The original CLEAN01 10/10 run and 520-frame
+  endurance result must not be attributed to the fork build.
+
+SHOOT06-RC1 is the feature release candidate, classified MAIN MILESTONE
+for this fork branch. Repeat the full hardware matrix and endurance test
+before considering promotion to `main`. No GitHub tag or release is
+proposed.
