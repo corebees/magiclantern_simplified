@@ -50,8 +50,11 @@ Fork build and hardware result, 2026-12-11:
   `aaf7023d45516fbf399ac0af6a922758b1569248c2fc923bab9712ea8269f5bf`.
 - The user installed this binary on the 5D IV and reported three shots
   across Classic and Adaptive plus regression checks, with no freeze,
-  Err70 or other observed bug. Per-mode shot counts and XMP counts were
-  not recorded.
+  Err70 or other observed bug at the time. Per-mode shot counts and XMP
+  counts were not recorded. A subsequent GUI regression was reported:
+  Canon GUI flash on ML entry and unwanted Quick Review on exit. The
+  separately built and hardware-tested GUI restoration is documented in
+  `5d4-shoot06-rc1-gui-restored.md`.
 - RTC, shutdown behavior and new Canon LOG counts have no explicit audit
   for this fork binary. The original CLEAN01 10/10 run and 520-frame
   endurance result must not be attributed to the fork build.
