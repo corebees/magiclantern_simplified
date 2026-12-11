@@ -6,10 +6,12 @@
 #include "tasks.h"
 #include "debug.h"
 #include "menu.h"
+#include "powersave.h"
 #include "property.h"
 #include "config.h"
 #include "gui.h"
 #include "lens.h"
+#include "fio-ml.h"
 #include "version.h"
 #include "edmac.h"
 #include "asm.h"
@@ -888,7 +890,96 @@ extern int show_cpu_usage_flag;
 static int gui_events_show = 0;
 static MENU_SELECT_FUNC(gui_events_toggle);
 
-#if defined(CONFIG_5D4_133) && defined(CONFIG_RAWPHOTO01_RESEARCH)
+#ifdef CONFIG_5D4_133
+
+CONFIG_INT("post.deflicker.classic.target",
+           rawphoto_classic_target, -4);
+
+/* C05: reflect the actual armed backend state. */
+int rawphoto_classic_ui_on;
+
+static int rawphoto_classic_session;
+static int rawphoto_adaptive_mode;
+static int rawphoto_adaptive_abort;
+
+/* ADP-A04: session-local Adaptive parameters. */
+static const unsigned rawphoto_adaptive_windows[] =
+    {3, 5, 7, 9, 15, 21, 31};
+
+static const int rawphoto_adaptive_guard_tenths[] =
+    {0, 4, 5, 6, 8, 10, 12};
+
+static int rawphoto_adaptive_window_choice = 2;
+static int rawphoto_adaptive_guard_choice = 3;
+
+static unsigned rawphoto_adaptive_session_window = 7;
+static float rawphoto_adaptive_session_guard = 0.6f;
+
+/* UX03-A03: observational UI state.
+ * No intervention in capture, guards or XMP publication.
+ */
+enum
+{
+    RP_UI_READY = 0,
+    RP_UI_ARMING,
+    RP_UI_CAPTURING,
+    RP_UI_EXPORTING,
+    RP_UI_COMPLETED,
+    RP_UI_ABORTED
+};
+
+static unsigned rawphoto_ui_state;
+static unsigned rawphoto_ui_frames;
+static unsigned rawphoto_ui_published;
+static unsigned rawphoto_ui_preserved;
+static unsigned rawphoto_ui_skipped;
+
+static void rawphoto_ui_set_state(unsigned state)
+{
+    __atomic_store_n(&rawphoto_ui_state, state,
+                     __ATOMIC_RELEASE);
+}
+
+static unsigned rawphoto_ui_get_state(void)
+{
+    return __atomic_load_n(&rawphoto_ui_state,
+                           __ATOMIC_ACQUIRE);
+}
+
+static void rawphoto_ui_reset(unsigned state)
+{
+    __atomic_store_n(&rawphoto_ui_frames, 0,
+                     __ATOMIC_RELEASE);
+    __atomic_store_n(&rawphoto_ui_published, 0,
+                     __ATOMIC_RELEASE);
+    __atomic_store_n(&rawphoto_ui_preserved, 0,
+                     __ATOMIC_RELEASE);
+    __atomic_store_n(&rawphoto_ui_skipped, 0,
+                     __ATOMIC_RELEASE);
+    rawphoto_ui_set_state(state);
+}
+
+static void rawphoto_ui_record_frame(void)
+{
+    __atomic_add_fetch(&rawphoto_ui_frames, 1,
+                       __ATOMIC_RELAXED);
+}
+
+static void rawphoto_ui_record_publish(int result)
+{
+    if (result == 1)
+        __atomic_add_fetch(&rawphoto_ui_published, 1,
+                           __ATOMIC_RELAXED);
+    else if (result == 2)
+        __atomic_add_fetch(&rawphoto_ui_preserved, 1,
+                           __ATOMIC_RELAXED);
+}
+static int rawphoto_classic_session_target;
+static int rawphoto_auto_stop_requested;
+static int rawphoto_auto_probe_ok;
+static int rawphoto_auto_publish_result;
+static unsigned rawphoto_auto_idle_since;
+
 #define RAWPHOTO_CLASS_SHTSS 0xA5
 #define RAWPHOTO_STORE_LEVEL 2
 #define RAWPHOTO_TIMEOUT_MS 60000u
@@ -989,9 +1080,9 @@ static void rawphoto_snapshot_mocom(struct rawphoto_mocom_snapshot *snapshot)
 static void rawphoto_log_mocom(unsigned id, const char *stage,
                                const struct rawphoto_mocom_snapshot *snapshot)
 {
-    DryosDebugMsg(0, 15, "R33 %08x MOCom %s valid=%d ms=%08x row=%d",
+    DryosDebugMsg(0, 15, "R34 %08x MOCom %s valid=%d ms=%08x row=%d",
                   id, stage, snapshot->valid, snapshot->timestamp, (int)snapshot->row);
-    DryosDebugMsg(0, 15, "R33 %08x MOCom %s cb=%08x ctx=%08x table=%08x",
+    DryosDebugMsg(0, 15, "R34 %08x MOCom %s cb=%08x ctx=%08x table=%08x",
                   id, stage, snapshot->callback, snapshot->context, snapshot->table);
 }
 
@@ -1155,6 +1246,14 @@ static int rawphoto_snapshot_descriptor(uint32_t handle)
     return -12;
 }
 
+#include "rawphoto_capture_plan.h"
+#include "rawphoto_stats.h"
+#include "rawphoto_combined.h"
+#include "rawphoto_ev.h"
+#include "rawphoto_ev_sequence.h"
+/* Armamento e raccolta del frame tengono rawphoto_log_sem. */
+static uint16_t rawphoto_r46_reference;
+#define RAWPHOTO_R45_TEST_REFERENCE 442u
 #define RAWPHOTO_BAYER_PITCH 12068u
 #define RAWPHOTO_BAYER_ROW_BYTES 14u
 #define RAWPHOTO_BAYER_ROWS 2u
@@ -1176,8 +1275,14 @@ static struct
     uint16_t y;
 } rawphoto_grid_positions[RAWPHOTO_GRID_ROWS][RAWPHOTO_GRID_COLS];
 
+static uint32_t rawphoto_grid_offsets[RAWPHOTO_GRID_ROWS][RAWPHOTO_GRID_COLS];
+static uint32_t rawphoto_black_offsets[RAWPHOTO_GRID_ROWS];
+static uint32_t rawphoto_region_offsets[COUNT(rawphoto_region_xy)][RAWPHOTO_BAYER_ROWS];
+static int rawphoto_plan_valid;
+
 static void rawphoto_init_grid_positions(void)
 {
+    rawphoto_plan_valid = 0;
     for (unsigned row = 0; row < RAWPHOTO_GRID_ROWS; row++)
         for (unsigned col = 0; col < RAWPHOTO_GRID_COLS; col++)
         {
@@ -1195,6 +1300,33 @@ static void rawphoto_init_grid_positions(void)
             rawphoto_grid_positions[row][col].y =
                 42u + top + (jitter >> 16) % (bottom - top);
         }
+
+    for (unsigned row = 0; row < RAWPHOTO_GRID_ROWS; row++)
+    {
+        for (unsigned col = 0; col < RAWPHOTO_GRID_COLS; col++)
+        {
+            if (!rp_plan_offset(
+                    rawphoto_grid_positions[row][col].x,
+                    rawphoto_grid_positions[row][col].y,
+                    &rawphoto_grid_offsets[row][col]))
+                return;
+        }
+
+        if (!rp_plan_offset(
+                32u, 100u + row * 184u,
+                &rawphoto_black_offsets[row]))
+            return;
+    }
+
+    for (unsigned i = 0; i < COUNT(rawphoto_region_xy); i++)
+        for (unsigned row = 0; row < RAWPHOTO_BAYER_ROWS; row++)
+            if (!rp_plan_offset(
+                    rawphoto_region_xy[i][0],
+                    rawphoto_region_xy[i][1] + row,
+                    &rawphoto_region_offsets[i][row]))
+                return;
+
+    rawphoto_plan_valid = 1;
 }
 
 static unsigned rawphoto_grid_rows;
@@ -1208,30 +1340,100 @@ static int rawphoto_photometry_done;
 
 static uint32_t rawphoto_usec_timer(void);
 
+/* R41-B: S768 distributed diagnostic capture, exact R41-A host plan.
+ * No allocator, FIO, photometry, or Canon pointer publication here.
+ * A complete 24 x 32 grid is required for task-context CRC publication.
+ */
+static const uint32_t rawphoto_r41_cols[RAWPHOTO_GRID_COLS] = {
+    420u, 784u, 1148u, 1526u, 1890u, 2254u, 2632u, 2996u, 3360u, 3738u, 4102u, 4466u, 4844u, 5208u, 5572u, 5950u, 6314u, 6692u, 7056u, 7420u, 7798u, 8162u, 8526u, 8904u, 9268u, 9632u, 10010u, 10374u, 10738u, 11116u, 11480u, 11844u
+};
+static const uint32_t rawphoto_r41_rows[RAWPHOTO_GRID_ROWS] = {
+    2751504u, 2763572u, 7289072u, 7301140u, 11802504u, 11814572u, 16340072u, 16352140u, 20877640u, 20889708u, 25391072u, 25403140u, 29928640u, 29940708u, 34442072u, 34454140u, 38979640u, 38991708u, 43517208u, 43529276u, 48030640u, 48042708u, 52568208u, 52580276u
+};
+
+
+/* R43: substitute 32 groups, never extend the capture. */
+static inline int rawphoto_r43_black_row(unsigned row)
+{
+    return (0x00C0C0C3u >> row) & 1u;
+}
+
+static const uint32_t
+rawphoto_r43_cols[RAWPHOTO_GRID_COLS] = {
+    42u, 84u, 126u, 168u, 1890u, 2254u, 2632u, 2996u, 3360u, 3738u, 4102u, 4466u, 4844u, 5208u, 5572u, 5950u, 6314u, 6692u, 7056u, 7420u, 7798u, 8162u, 8526u, 8904u, 9268u, 9632u, 10010u, 10374u, 10738u, 11116u, 11480u, 11844u
+};
+
 static void rawphoto_copy_grid(uint32_t bay)
 {
+    rawphoto_grid_rows = 0;
     rawphoto_grid_start = rawphoto_usec_timer();
+
+    const uint32_t max_off =
+        rawphoto_r41_rows[RAWPHOTO_GRID_ROWS - 1u] +
+        rawphoto_r41_cols[RAWPHOTO_GRID_COLS - 1u];
+
+    if ((bay & 1u) ||
+        max_off > RP_AVAILABLE - RAWPHOTO_BAYER_ROW_BYTES ||
+        max_off > UINT32_MAX - bay ||
+        RAWPHOTO_BAYER_ROW_BYTES > UINT32_MAX - bay - max_off)
+        goto done;
+
+    const uint32_t terminal =
+        (rawphoto_lossless.primary & 0x3fffffffu) +
+        RAWPHOTO_WRITER22_DELTA;
+
     for (unsigned row = 0; row < RAWPHOTO_GRID_ROWS; row++)
     {
+        const uint32_t *cols = rawphoto_r43_black_row(row)
+            ? rawphoto_r43_cols : rawphoto_r41_cols;
+
         for (unsigned col = 0; col < RAWPHOTO_GRID_COLS; col++)
         {
-            unsigned x = rawphoto_grid_positions[row][col].x;
-            unsigned y = rawphoto_grid_positions[row][col].y;
-            uint32_t address = bay + y * RAWPHOTO_BAYER_PITCH + x * 7u / 4u;
-            const volatile uint16_t *source = (const volatile uint16_t *)(uintptr_t)address;
+            if (rawphoto_usec_timer() - rawphoto_grid_start >=
+                    RAWPHOTO_GRID_BUDGET_US ||
+                *(const volatile uint32_t *)RAWPHOTO_WRITER22_ADDR != terminal)
+                goto fail;
+
+            const volatile uint16_t *source =
+                (const volatile uint16_t *)(uintptr_t)
+                (bay + rawphoto_r41_rows[row] + cols[col]);
+
             for (unsigned j = 0; j < RAWPHOTO_BAYER_ROW_BYTES / 2u; j++)
-                rawphoto_grid[row][col][j] = source[j];
+                rawphoto_grid[row][col][j] = *source++;
         }
-        unsigned black_y = 100u + row * 184u;
-        const volatile uint16_t *black =
-            (const volatile uint16_t *)(uintptr_t)(bay + black_y * RAWPHOTO_BAYER_PITCH + 56u);
-        for (unsigned j = 0; j < RAWPHOTO_BAYER_ROW_BYTES / 2u; j++)
-            rawphoto_black_grid[row][j] = black[j];
+
+        if (*(const volatile uint32_t *)RAWPHOTO_WRITER22_ADDR != terminal)
+            goto fail;
+
         rawphoto_grid_rows++;
-        if (rawphoto_usec_timer() - rawphoto_grid_start >= RAWPHOTO_GRID_BUDGET_US)
-            break;
     }
-    rawphoto_grid_elapsed = rawphoto_usec_timer() - rawphoto_grid_start;
+
+    goto done;
+
+fail:
+    rawphoto_grid_rows = 0;
+
+done:
+    rawphoto_grid_elapsed =
+        rawphoto_usec_timer() - rawphoto_grid_start;
+
+    /* A timer check cannot interrupt a stalled bus load. */
+    if (rawphoto_grid_elapsed >= RAWPHOTO_GRID_BUDGET_US ||
+        rawphoto_grid_rows != RAWPHOTO_GRID_ROWS)
+        rawphoto_grid_rows = 0;
+}
+
+/* IEEE CRC32 over copied bytes only, in task context before rearm. */
+static uint32_t rawphoto_r39_crc(const unsigned char *p, unsigned n)
+{
+    uint32_t crc = 0xffffffffu;
+    for (unsigned i = 0; i < n; i++)
+    {
+        crc ^= p[i];
+        for (unsigned bit = 0; bit < 8; bit++)
+            crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
+    }
+    return ~crc;
 }
 
 static void rawphoto_green_values(const uint16_t *word, unsigned green[4])
@@ -1252,8 +1454,109 @@ static void rawphoto_green_odd_row(const uint16_t *word, unsigned green[4])
     green[3] = ((word[5] & 4095u) << 2) | (word[6] >> 14);
 }
 
+
+/* R42-B: diagnostic statistics from private S768 storage only.
+ * Called in task context, under rawphoto_log_sem, before rearm.
+ * Never enables the historical sidecar writer.
+ */
+struct rawphoto_r42_result
+{
+    uint16_t count;
+    uint16_t minimum;
+    uint16_t maximum;
+    uint16_t p10;
+    uint16_t p50;
+    uint16_t p90;
+    uint16_t p99;
+    uint32_t elapsed;
+    uint32_t hist_crc;
+};
+
+static struct rp42_stats rawphoto_r42_workspace;
+
+
+/* Private-buffer black diagnostic, never Canon memory. */
+static void rawphoto_r43_measure(
+    const uint8_t *data,
+    size_t bytes,
+    unsigned rows,
+    int valid,
+    struct rawphoto_r42_result *out)
+{
+    memset(out, 0, sizeof(*out));
+
+    if (!data || bytes != RP42_BYTES ||
+        rows != RP42_ROWS || valid != 1)
+        return;
+
+    struct rp42_stats *s = &rawphoto_r42_workspace;
+    memset(s->hist, 0, sizeof(s->hist));
+
+    unsigned n = 0;
+
+    for (unsigned row = 0; row < RP42_ROWS; row++)
+    {
+        if (!rawphoto_r43_black_row(row))
+            continue;
+
+        for (unsigned col = 0; col < 4u; col++)
+        {
+            uint16_t pixels[8];
+
+            rp42_unpack(
+                data + (row * RP42_COLS + col)
+                       * RP42_GROUP_BYTES,
+                pixels);
+
+            for (unsigned i = 1u - (row & 1u);
+                 i < 8u; i += 2u)
+            {
+                if (n >= 128u)
+                    return;
+
+                unsigned v = pixels[i];
+                s->green[n++] = (uint16_t)v;
+                s->hist[v >> 6]++;
+            }
+        }
+    }
+
+    if (n != 128u)
+        return;
+
+    /* Bounded insertion sort over 128 private values. */
+    for (unsigned i = 1; i < n; i++)
+    {
+        uint16_t v = s->green[i];
+        unsigned j = i;
+
+        while (j && s->green[j-1] > v)
+        {
+            s->green[j] = s->green[j-1];
+            j--;
+        }
+
+        s->green[j] = v;
+    }
+
+    out->minimum = s->green[0];
+    out->maximum = s->green[127];
+    out->p10 = s->green[12];
+    out->p50 = s->green[63];
+    out->p90 = s->green[115];
+    out->p99 = s->green[126];
+
+    out->hist_crc = rawphoto_r39_crc(
+        (const unsigned char *)s->hist,
+        sizeof(s->hist));
+
+    out->count = (uint16_t)n;
+}
+
 static void rawphoto_measure_photometry(void)
 {
+    /* R39 diagnostic data is not a photometry grid. */
+    return;
     if (rawphoto_photometry_done ||
         __atomic_load_n(&rawphoto_lossless_state, __ATOMIC_ACQUIRE) != RAWPHOTO_ACK_READY ||
         rawphoto_grid_rows != RAWPHOTO_GRID_ROWS)
@@ -1309,6 +1612,8 @@ static void rawphoto_measure_photometry(void)
 
 static int rawphoto_copy_bayer(void)
 {
+    if (!rawphoto_plan_valid)
+        return -5;
     uint32_t base = rawphoto_lossless.primary;
     uint32_t bay = rawphoto_lossless.rd_bay_address;
     if (rawphoto_lossless.descriptor_result != 1 ||
@@ -1352,11 +1657,9 @@ static int rawphoto_copy_bayer(void)
 
     for (unsigned i = 0; i < COUNT(rawphoto_region_xy); i++)
     {
-        unsigned x = rawphoto_region_xy[i][0];
-        unsigned y = rawphoto_region_xy[i][1];
         for (unsigned row = 0; row < RAWPHOTO_BAYER_ROWS; row++)
         {
-            uint32_t address = bay + (y + row) * RAWPHOTO_BAYER_PITCH + x * 7u / 4u;
+            uint32_t address = bay + rawphoto_region_offsets[i][row];
             const volatile uint8_t *source = (const volatile uint8_t *)(uintptr_t)address;
             for (unsigned j = 0; j < RAWPHOTO_BAYER_ROW_BYTES; j++)
                 rawphoto_bayer[i][row][j] = source[j];
@@ -1371,6 +1674,176 @@ static int rawphoto_copy_bayer(void)
 static uint32_t rawphoto_usec_timer(void)
 {
     return *(const volatile uint32_t *)RAWPHOTO_USEC_TIMER;
+}
+
+
+/* R37-A: diagnostic early probe.
+ * No Bayer read in the default configuration.
+ * Never use this as a full-frame ownership guarantee.
+ */
+#ifndef RAWPHOTO_EARLY_READ_ENABLE
+#define RAWPHOTO_EARLY_READ_ENABLE 1
+#endif
+
+#define RAWPHOTO_EARLY_BUDGET_US 250u
+
+static uint8_t rawphoto_early_data[sizeof(rawphoto_bayer)];
+static struct rawphoto_mpu_snapshot rawphoto_early_mpu;
+
+static uint32_t rawphoto_early_base;
+static uint32_t rawphoto_early_us;
+static int rawphoto_early_rc;
+
+static int rawphoto_probe_early(void)
+{
+    uint32_t base = rawphoto_ack.destination;
+
+    if (!rawphoto_plan_valid ||
+        !rawphoto_ack.fields_valid ||
+        rawphoto_ack.capture_valid != 1 ||
+        rawphoto_ack.mpidr != 0 ||
+        (rawphoto_ack.cpsr & 0x1fu) != 0x13u ||
+        base < 0x40000000u ||
+        base > 0x80000000u - RAWPHOTO_WRITER22_DELTA)
+        return -1;
+
+    uint32_t terminal =
+        (base & 0x3fffffffu) + RAWPHOTO_WRITER22_DELTA;
+
+    if (rawphoto_ack.writer_word != terminal)
+        return -2;
+
+    uint32_t start = rawphoto_usec_timer();
+
+    memset(&rawphoto_early_mpu, 0, sizeof(rawphoto_early_mpu));
+    rawphoto_snapshot_mpu(&rawphoto_early_mpu);
+
+    const struct rawphoto_mpu_snapshot *mpu =
+        &rawphoto_early_mpu;
+
+    if (mpu->mpidr != 0 || !(mpu->sctlr & 1) || mpu->count != 8 ||
+        mpu->region[0].base || mpu->region[0].size != 0x3F ||
+        mpu->region[0].access != 0x320)
+        return -4;
+
+    /* Reject any higher-priority region intersecting the allocation. */
+    for (unsigned i = 1; i < mpu->count; i++)
+    {
+        const struct rawphoto_mpu_region *region = &mpu->region[i];
+        if (!(region->size & 1u))
+            continue;
+        unsigned exponent = ((region->size >> 1) & 31u) + 1u;
+        if (exponent < 5 || exponent >= 32)
+            return -4;
+        uint32_t size = 1u << exponent;
+        uint32_t start = region->base & ~(size - 1);
+        if (start < base + RAWPHOTO_WRITER22_DELTA &&
+            (start >= base || base - start < size))
+            return -4;
+    }
+
+
+    uint32_t bay = base + 0xBC9Eu;
+
+    if (bay & 1u)
+        return -3;
+
+    rawphoto_early_base = base;
+
+    /* Validate every span before the optional memory read. */
+    for (unsigned i = 0; i < COUNT(rawphoto_region_xy); i++)
+    {
+        for (unsigned row = 0; row < RAWPHOTO_BAYER_ROWS; row++)
+        {
+            uint32_t off = rawphoto_region_offsets[i][row];
+
+            if (off > RP_AVAILABLE - RAWPHOTO_BAYER_ROW_BYTES)
+                return -5;
+        }
+    }
+
+    if (rawphoto_usec_timer() - start >= RAWPHOTO_EARLY_BUDGET_US)
+        return -6;
+
+#if RAWPHOTO_EARLY_READ_ENABLE
+    unsigned n = 0;
+
+    for (unsigned i = 0; i < COUNT(rawphoto_region_xy); i++)
+    {
+        for (unsigned row = 0; row < RAWPHOTO_BAYER_ROWS; row++)
+        {
+            if (rawphoto_usec_timer() - start >= RAWPHOTO_EARLY_BUDGET_US)
+                return -6;
+
+            if (*(const volatile uint32_t *)RAWPHOTO_WRITER22_ADDR != terminal)
+                return -7;
+
+            uint32_t address =
+                bay + rawphoto_region_offsets[i][row];
+
+            const volatile uint8_t *source =
+                (const volatile uint8_t *)(uintptr_t)address;
+
+            for (unsigned j = 0; j < RAWPHOTO_BAYER_ROW_BYTES; j++)
+                rawphoto_early_data[n++] = source[j];
+        }
+    }
+
+    if (n != sizeof(rawphoto_early_data))
+        return -8;
+
+    if (*(const volatile uint32_t *)RAWPHOTO_WRITER22_ADDR != terminal)
+        return -7;
+
+    if (rawphoto_usec_timer() - start >= RAWPHOTO_EARLY_BUDGET_US)
+        return -6;
+
+    return 1;
+#else
+    /* Metadata/geometry gate only; no Bayer dereference. */
+    return 2;
+#endif
+}
+
+static void rawphoto_collect_early_probe(void)
+{
+    rawphoto_early_base = 0;
+    rawphoto_early_rc = 0;
+    rawphoto_early_us = 0;
+
+    uint32_t start = rawphoto_usec_timer();
+
+    rawphoto_early_rc = rawphoto_probe_early();
+    rawphoto_early_us = rawphoto_usec_timer() - start;
+}
+
+static int rawphoto_compare_early_late(void)
+{
+    if (rawphoto_early_rc != 1 ||
+        rawphoto_bayer_result != 1 ||
+        rawphoto_early_base != rawphoto_lossless.primary ||
+        rawphoto_lossless.rd_bay_address != rawphoto_early_base + 0xBC9Eu)
+        return -1;
+
+    const uint8_t *late = (const uint8_t *)rawphoto_bayer;
+    int equal_groups = 0;
+
+    for (unsigned off = 0;
+         off < sizeof(rawphoto_early_data);
+         off += RAWPHOTO_BAYER_ROW_BYTES)
+    {
+        int equal = 1;
+
+        for (unsigned j = 0; j < RAWPHOTO_BAYER_ROW_BYTES; j++)
+        {
+            if (rawphoto_early_data[off+j] != late[off+j])
+                equal = 0;
+        }
+
+        equal_groups += equal;
+    }
+
+    return equal_groups;
 }
 
 static void rawphoto_mocom_wrapper(uint32_t context, uint32_t message, uint32_t payload)
@@ -1403,6 +1876,7 @@ static void rawphoto_mocom_wrapper(uint32_t context, uint32_t message, uint32_t 
             }
             asm volatile("mrc p15, 0, %0, c0, c0, 5" : "=r"(rawphoto_ack.mpidr));
             asm volatile("mrs %0, cpsr" : "=r"(rawphoto_ack.cpsr));
+            rawphoto_collect_early_probe();
             __atomic_store_n(&rawphoto_ack_state, RAWPHOTO_ACK_READY, __ATOMIC_RELEASE);
         }
     }
@@ -1506,6 +1980,9 @@ static struct
     int original;
     int armed;
     int arm_rc;
+    int r40_original00;
+    int r40_armed00;
+    int r40_arm_rc00;
     struct rawphoto_writer_sample idle;
     struct rawphoto_writer_sample review;
     struct rawphoto_writer_sample changes[RAWPHOTO_WRITER22_CHANGES];
@@ -1524,8 +2001,10 @@ static uintptr_t rawphoto_logger(void)
     return *(volatile uint32_t *)0x5414;
 }
 
-static int rawphoto_store_level(uintptr_t state)
+static int rawphoto_store_level_at(uintptr_t state, unsigned offset)
 {
+    if (offset != 0x213u && offset != 0x24u)
+        return -1;
     if (state < 0x4000 || state > 0x40000000 - 0x324 || (state & 3) ||
         state != rawphoto_logger())
         return -1;
@@ -1534,8 +2013,18 @@ static int rawphoto_store_level(uintptr_t state)
     if (header[0] != *(volatile uint32_t *)0x2C04 || !header[3])
         return -1;
 
-    int level = *(const volatile uint8_t *)(state + 0x213);
+    int level = *(const volatile uint8_t *)(state + offset);
     return state == rawphoto_logger() && level <= 15 ? level : -1;
+}
+
+static int rawphoto_store_level(uintptr_t state)
+{
+    return rawphoto_store_level_at(state, 0x213u);
+}
+
+static int rawphoto_r40_level00(uintptr_t state)
+{
+    return rawphoto_store_level_at(state, 0x24u);
 }
 
 /* Serialized by rawphoto_log_sem. Keep the original value on failure
@@ -1550,21 +2039,33 @@ static int rawphoto_restore(const char *reason, int file_after)
         restore_rc = call("dmstore", RAWPHOTO_CLASS_SHTSS, rawphoto_log.original);
 
     int restored = rawphoto_store_level(rawphoto_log.logger);
-    DryosDebugMsg(0, 15, "R33 %08x %s A5 orig=%d arm=%d pre=%d restored=%d",
+    int before00 = rawphoto_r40_level00(rawphoto_log.logger);
+    int restore_rc00 = 0;
+    if (before00 >= 0 && before00 != rawphoto_log.r40_original00)
+        restore_rc00 = call("dmstore", 0, rawphoto_log.r40_original00);
+    int restored00 = rawphoto_r40_level00(rawphoto_log.logger);
+    DryosDebugMsg(0, 15, "R40 %08x %s C00 orig=%d arm=%d pre=%d restored=%d",
+                  rawphoto_log.id, reason, rawphoto_log.r40_original00,
+                  rawphoto_log.r40_armed00, before00, restored00);
+    DryosDebugMsg(0, 15, "R40 %08x C00 arm_rc=%d restore_rc=%d",
+                  rawphoto_log.id, rawphoto_log.r40_arm_rc00, restore_rc00);
+    DryosDebugMsg(0, 15, "R34 %08x %s A5 orig=%d arm=%d pre=%d restored=%d",
                   rawphoto_log.id, reason, rawphoto_log.original,
                   rawphoto_log.armed, before, restored);
-    DryosDebugMsg(0, 15, "R33 %08x dmstore arm_rc=%d restore_rc=%d files=%d/%d",
+    DryosDebugMsg(0, 15, "R34 %08x dmstore arm_rc=%d restore_rc=%d files=%d/%d",
                   rawphoto_log.id, rawphoto_log.arm_rc, restore_rc,
                   rawphoto_log.file_before, file_after);
 
-    if (restored != rawphoto_log.original)
+    if (restored != rawphoto_log.original || restored00 != rawphoto_log.r40_original00)
     {
-        NotifyBox(8000, "R33 %08x restore failed (%d/%d)", rawphoto_log.id,
-                  rawphoto_log.original, restored);
+        NotifyBox(8000, "R40 %08x restore failed A5=%d C00=%d", rawphoto_log.id,
+                  restored, restored00);
         return 0;
     }
 
     rawphoto_log.logger = 0;
+    __atomic_store_n(&rawphoto_classic_ui_on, 0,
+                     __ATOMIC_RELEASE);
     return 1;
 }
 
@@ -1575,6 +2076,22 @@ static int rawphoto_lock(void)
 
 #define RAWPHOTO_SEQUENCE_SHOTS 10u
 
+#include "rawphoto_adaptive.h"
+#include "rawphoto_adaptive_storage.h"
+#include "rawphoto_low_signal.h"
+
+/* Adaptive storage belongs to the arm task only. */
+static void *rawphoto_adaptive_allocate(size_t bytes)
+{
+    return ml_alloc_persistent_am(bytes, __FILE__, __LINE__);
+}
+
+static void rawphoto_adaptive_release(void *ptr)
+{
+    free(ptr);
+}
+static uint32_t rawphoto_adaptive_expected_bytes;
+
 static struct rawphoto_sequence_record
 {
     int file;
@@ -1583,8 +2100,25 @@ static struct rawphoto_sequence_record
     int photometry_done;
     unsigned median;
     uint32_t ack_timer;
+    int early_rc;
+    int early_equal_groups;
+    uint32_t early_us;
+    uint32_t early_base;
     uint32_t copy_start;
     uint32_t copy_elapsed;
+    uint32_t r39_crc;
+    struct rawphoto_r42_result r42;
+    struct rp44_result r44;
+    uint32_t r44_elapsed;
+    uint32_t r44_valid;
+    int32_t r45_q16;
+    uint32_t r45_elapsed;
+    uint32_t r45_valid;
+    int32_t r46_q16;
+    uint16_t r46_ref;
+    uint16_t r46_valid;
+    char r47_cr2[40];
+    uint8_t r47f_eligible;
     uint32_t worker_start;
     uint32_t worker_elapsed;
     uint32_t job;
@@ -1611,6 +2145,8 @@ static int rawphoto_writer_started;
 static unsigned rawphoto_writer_published;
 static unsigned rawphoto_writer_done;
 static unsigned rawphoto_writer_peak;
+static uint32_t rawphoto_writer_hold_start;
+static uint32_t rawphoto_writer_hold_end;
 
 static void rawphoto_arm_next_frame(void)
 {
@@ -1628,7 +2164,246 @@ static void rawphoto_arm_next_frame(void)
 }
 
 /* Export a diagnostic exposure correction, isolated from production sidecars. */
-static void rawphoto_benchmark_sidecar(struct rawphoto_sequence_record *record)
+static int rawphoto_r47_arm_folder;
+static int rawphoto_r47f_baseline_ok;
+static unsigned rawphoto_r47f_existing;
+static char rawphoto_r47f_dcim[24];
+static struct
+{
+    unsigned count;
+    char name[13];
+} rawphoto_r47f_index[RAWPHOTO_SEQUENCE_SHOTS];
+
+static int rawphoto_r47f_slot(const char *name)
+{
+    for (unsigned i = 0; i < 12; i++)
+    {
+        char c = name[i];
+        if (!c || c == '/' || c == '\\' || c == ':')
+            return -1;
+    }
+    if (name[12] || strcasecmp(name + 8, ".CR2"))
+        return -1;
+
+    int number = 0;
+    for (unsigned i = 4; i < 8; i++)
+    {
+        if (name[i] < '0' || name[i] > '9')
+            return -1;
+        number = number * 10 + name[i] - '0';
+    }
+    int slot = number - rawphoto_log.file_before - 1;
+    return slot >= 0 && slot < (int)RAWPHOTO_SEQUENCE_SHOTS ? slot : -1;
+}
+
+/* Called only by the manual arm/export tasks. */
+static int rawphoto_r47f_index_dcim(void)
+{
+    memset(rawphoto_r47f_index, 0, sizeof(rawphoto_r47f_index));
+    struct fio_file file;
+    struct fio_dirent *dir = FIO_FindFirstEx(rawphoto_r47f_dcim, &file);
+    if (!dir || IS_ERROR(dir))
+        return 0;
+
+    uint32_t started = rawphoto_usec_timer();
+    unsigned entries = 0;
+    do
+    {
+        if (++entries > 20000u || rawphoto_usec_timer() - started > 2000000u)
+        {
+            FIO_FindClose(dir);
+            return 0;
+        }
+        int slot = (file.mode & 0x10u) ? -1 : rawphoto_r47f_slot(file.name);
+        if (slot >= 0 && ++rawphoto_r47f_index[slot].count == 1)
+            memcpy(rawphoto_r47f_index[slot].name, file.name, 13);
+    } while (FIO_FindNextEx(dir, &file) == 0);
+    FIO_FindClose(dir);
+    return 1;
+}
+
+static int rawphoto_r47f_index_stable(int expected_file)
+{
+    const volatile struct card_info *card = rawphoto_log.card;
+    return card && get_shooting_card() == rawphoto_log.card &&
+           card->file_number == expected_file &&
+           card->folder_number == rawphoto_r47_arm_folder &&
+           rawphoto_r47f_index_dcim() &&
+           get_shooting_card() == rawphoto_log.card &&
+           card->file_number == expected_file &&
+           card->folder_number == rawphoto_r47_arm_folder;
+}
+
+static void rawphoto_r47f_snapshot(unsigned id)
+{
+    int size = snprintf(rawphoto_r47f_dcim, sizeof(rawphoto_r47f_dcim),
+                        "%s", get_dcim_dir());
+    rawphoto_r47f_existing = 0;
+    rawphoto_r47f_baseline_ok = size > 0 && size < (int)sizeof(rawphoto_r47f_dcim) &&
+        rawphoto_r47_arm_folder >= 100 && rawphoto_r47_arm_folder <= 999 &&
+        rawphoto_r47f_index_stable(rawphoto_log.file_before);
+    if (rawphoto_r47f_baseline_ok)
+        for (unsigned i = 0; i < RAWPHOTO_SEQUENCE_SHOTS; i++)
+            if (rawphoto_r47f_index[i].count)
+                rawphoto_r47f_existing |= 1u << i;
+    DryosDebugMsg(0, 15, "R47F %08x BASE ok=%d existing=%08x dir=%s",
+                  id, rawphoto_r47f_baseline_ok, rawphoto_r47f_existing, rawphoto_r47f_dcim);
+}
+
+static void rawphoto_r47f_resolve(struct rawphoto_sequence_record *record, unsigned id)
+{
+    int slot = record->file - rawphoto_log.file_before - 1;
+    if (!record->r47f_eligible || slot < 0 || slot >= (int)RAWPHOTO_SEQUENCE_SHOTS)
+        return;
+
+    int existed = (rawphoto_r47f_existing >> slot) & 1u;
+    unsigned matches = rawphoto_r47f_index[slot].count;
+    DryosDebugMsg(0, 15, "R47F %08x MATCH file=%d old=%d count=%d",
+                  id, record->file, existed, (int)matches);
+    if (existed || matches != 1u)
+        return;
+
+    int size = snprintf(record->r47_cr2, sizeof(record->r47_cr2),
+                        "%s/%s", rawphoto_r47f_dcim, rawphoto_r47f_index[slot].name);
+    if (size <= 0 || size >= (int)sizeof(record->r47_cr2))
+        record->r47_cr2[0] = 0;
+}
+
+static int rawphoto_auto_identity(int file)
+{
+    const volatile struct card_info *card = rawphoto_log.card;
+    return card &&
+           get_shooting_card() == rawphoto_log.card &&
+           card->folder_number == rawphoto_r47_arm_folder &&
+           card->file_number == file &&
+           !lens_info.job_state;
+}
+
+/* Deferred export checks the last captured identity and each CR2 size. */
+static int rawphoto_adaptive_identity(
+    const char *path, uint32_t expected)
+{
+    uint32_t bytes = 0;
+
+    return !lv && !ml_shutdown_requested &&
+        rawphoto_auto_identity(rawphoto_sequence_last_file) &&
+        expected &&
+        !FIO_GetFileSize(path, &bytes) &&
+        bytes == expected &&
+        rawphoto_auto_identity(rawphoto_sequence_last_file);
+}
+
+/* Use the native 5D4 operation. FIO_RenameFile can fall back to copy/delete. */
+extern int _FIO_RenameFile(const char *src, const char *dst);
+
+static int rawphoto_r48_matches(const char *path, uint32_t expected)
+{
+    uint32_t size = 0;
+    if (FIO_GetFileSize(path, &size) || size != sizeof(expected))
+        return 0;
+
+    FILE *file = FIO_OpenFile(path, O_RDONLY);
+    if (!file)
+        return 0;
+    uint32_t actual = 0;
+    int count = FIO_ReadFile(file, &actual, sizeof(actual));
+    FIO_CloseFile(file);
+    return count == (int)sizeof(actual) && actual == expected;
+}
+
+static int rawphoto_r48_write_probe(const char *path, uint32_t marker)
+{
+    FILE *file = FIO_CreateFile(path);
+    if (!file)
+        return 0;
+    int count = FIO_WriteFile(file, &marker, sizeof(marker));
+    FIO_CloseFile(file);
+    return count == (int)sizeof(marker) && rawphoto_r48_matches(path, marker);
+}
+
+/* Check collision and successful cross-directory rename on the shooting card. */
+static int rawphoto_r48_probe(unsigned id)
+{
+    char src[48], dst[48];
+    unsigned suffix = id & 0x0FFFFFFFu;
+    int s = snprintf(src, sizeof(src), "%s:/ML/LOGS/P%07X.TMP",
+                     rawphoto_log.card->drive_letter, suffix);
+    int d = snprintf(dst, sizeof(dst), "%s/P%07X.TMP", rawphoto_r47f_dcim, suffix);
+    int result = -1, collision = 0, moved = -1;
+    const uint32_t source_marker = 0x53383452u, target_marker = 0x44383452u;
+
+    if (s <= 0 || s >= (int)sizeof(src) || d <= 0 || d >= (int)sizeof(dst) ||
+        get_shooting_card() != rawphoto_log.card || is_file(src) || is_file(dst))
+        goto report;
+
+    result = -2;
+    if (!rawphoto_r48_write_probe(src, source_marker) ||
+        !rawphoto_r48_write_probe(dst, target_marker))
+        goto cleanup;
+
+    result = -3;
+    collision = _FIO_RenameFile(src, dst);
+    if (!collision || !rawphoto_r48_matches(src, source_marker) ||
+        !rawphoto_r48_matches(dst, target_marker))
+        goto cleanup;
+
+    result = -4;
+    if (FIO_RemoveFile(dst))
+        goto cleanup;
+
+    result = -5;
+    moved = _FIO_RenameFile(src, dst);
+    if (!moved && !is_file(src) && rawphoto_r48_matches(dst, source_marker))
+        result = 1;
+
+cleanup:
+    if (is_file(src) && FIO_RemoveFile(src))
+        result = -6;
+    if (is_file(dst) && FIO_RemoveFile(dst))
+        result = -6;
+report:
+    DryosDebugMsg(0, 15, "R48A %08x PROBE rc=%d collision=%d move=%d",
+                  id, result, collision, moved);
+    return result == 1;
+}
+
+static void rawphoto_r48_publish(const struct rawphoto_sequence_record *record,
+                                 unsigned id, const char *staged, uint32_t size)
+{
+    char dst[sizeof(record->r47_cr2)];
+    size_t len = strlen(record->r47_cr2);
+    if (len < 4 || len >= sizeof(dst) || get_shooting_card() != rawphoto_log.card)
+        return;
+
+    if (rawphoto_classic_session == 2 &&
+        !rawphoto_auto_identity(record->file))
+        return;
+
+    if (rawphoto_classic_session == 3 &&
+        !rawphoto_adaptive_identity(record->r47_cr2,
+                                    rawphoto_adaptive_expected_bytes))
+        return;
+
+    memcpy(dst, record->r47_cr2, len - 4);
+    memcpy(dst + len - 4, ".XMP", 5);
+    int result = 2;  /* preexisting destination preserved */
+    if (!is_file(dst))
+    {
+        int rc = _FIO_RenameFile(staged, dst);
+        uint32_t written = 0;
+        result = rc ? -1 : -2;
+        if (!rc && !is_file(staged) && !FIO_GetFileSize(dst, &written) && written == size)
+            result = 1;
+    }
+    if (rawphoto_classic_session >= 2)
+        rawphoto_auto_publish_result = result;
+    DryosDebugMsg(0, 15, "R48A %08x PUBLISH file=%d rc=%d %s",
+                  id, record->file, result, dst);
+}
+
+/* Runs during manual export, with staging retained if publication is skipped. */
+static void rawphoto_r47_stage_xmp(struct rawphoto_sequence_record *record,
+                                  unsigned id, int publish)
 {
     static const char format[] =
         "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"Magic Lantern\">\n"
@@ -1639,26 +2414,69 @@ static void rawphoto_benchmark_sidecar(struct rawphoto_sequence_record *record)
         "crs:ProcessVersion=\"6.7\" crs:Exposure2012=\"%s%d.%05d\" "
         "bench:Session=\"%08x\" bench:FileNumber=\"%d\" bench:GreenP50=\"%d\"/>\n"
         "</rdf:RDF>\n</x:xmpmeta>\n";
-    if (!record->photometry_done || get_shooting_card() != rawphoto_log.card)
+    if (!record->r46_valid || !record->r47_cr2[0] ||
+        get_shooting_card() != rawphoto_log.card)
+    {
+        record->sidecar_result = -6;
         return;
+    }
+    uint32_t raw_bytes = 0;
+    int rc = FIO_GetFileSize(record->r47_cr2, &raw_bytes);
+    DryosDebugMsg(0, 15, "R47D %08x PATH file=%d %s",
+                  id, record->file, record->r47_cr2);
+    DryosDebugMsg(0, 15, "R47D %08x CR2 file=%d rc=%d bytes=%d",
+                  id, record->file, rc, (int)raw_bytes);
+    if (rc || !raw_bytes || get_shooting_card() != rawphoto_log.card)
+    {
+        record->sidecar_result = -7;
+        return;
+    }
 
     char path[80];
     char xml[512];
     snprintf(path, sizeof(path), "%s:/ML/LOGS/R%03X%04d.XMP",
              rawphoto_log.card->drive_letter, rawphoto_log.id & 0xFFFu, record->file);
-    if (record->black_level == 0 || record->black_level >= 15000u)
+    int64_t q16 = record->r46_q16;
+
+    if (rawphoto_classic_session &&
+        rawphoto_classic_session != 3)
     {
-        record->sidecar_result = -6;
-        return;
+        const int black = (int)record->r44.black;
+        const int net = (int)record->r44.corrected[1];
+
+        if (!record->r44_valid ||
+            black <= 0 || black >= 15000 || net <= 0)
+        {
+            record->sidecar_result = -8;
+            return;
+        }
+
+        const int range = 15000 - black;
+        const int signal = COERCE(net, 1, range);
+
+        const float ev =
+            (float)rawphoto_classic_session_target
+            + log2f((float)range)
+            - log2f((float)signal);
+
+        const float scaled = ev * 65536.0f;
+
+        q16 = (int32_t)(scaled >= 0.0f
+                      ? scaled + 0.5f
+                      : scaled - 0.5f);
+
+        DryosDebugMsg(0, 15,
+            "CL01 %08x EV file=%d target=%d black=%d net=%d q16=%d",
+            id, record->file,
+            rawphoto_classic_session_target,
+            black, net, (int)q16);
     }
-    const int range = 15000 - (int)record->black_level;
-    const int signal = COERCE((int)record->median - (int)record->black_level, 1, range);
-    const float correction = -4.0f + log2f((float)range) - log2f((float)signal);
-    record->ev_x100000 = (int)(correction * 100000.0f);
-    int magnitude = ABS(record->ev_x100000);
-    int size = snprintf(xml, sizeof(xml), format, record->ev_x100000 < 0 ? "-" : "",
-                        magnitude / 100000, magnitude % 100000, rawphoto_log.id,
-                        record->file, (int)record->median);
+    uint64_t magnitude_q16 = q16 < 0 ? -q16 : q16;
+    int magnitude = (int)((magnitude_q16 * 100000u + 32768u) >> 16);
+    record->ev_x100000 = q16 < 0 ? -magnitude : magnitude;
+    int size = snprintf(xml, sizeof(xml), format, q16 < 0 ? "-" : "+",
+                        magnitude / 100000, magnitude % 100000, id,
+                        record->file, (int)record->r44.corrected[1]);
     if (size <= 0 || size >= (int)sizeof(xml))
     {
         record->sidecar_result = -1;
@@ -1690,19 +2508,24 @@ static void rawphoto_benchmark_sidecar(struct rawphoto_sequence_record *record)
     record->write_us = written_at - opened_at;
     record->close_us = closed_at - written_at;
     record->sidecar_elapsed = closed_at - record->sidecar_at;
-    if (written != size)
-    {
-        record->sidecar_result = -4;
-        return;
-    }
     uint32_t file_size = 0;
-    if (FIO_GetFileSize(path, &file_size) || file_size != (unsigned)size)
-    {
+    if (written != size)
+        record->sidecar_result = -4;
+    else if (FIO_GetFileSize(path, &file_size) || file_size != (unsigned)size)
         record->sidecar_result = -5;
+    if (record->sidecar_result < 0)
+    {
+        if (get_shooting_card() == rawphoto_log.card)
+            DryosDebugMsg(0, 15, "R47 %08x XMP cleanup=%d path=%s",
+                          id, FIO_RemoveFile(path), path);
         return;
     }
     record->sidecar_result = 1;
     record->sidecar_bytes = file_size;
+    DryosDebugMsg(0, 15, "R47 %08x XMP file=%d ev100k=%d path=%s",
+                  id, record->file, record->ev_x100000, path);
+    if (publish)
+        rawphoto_r48_publish(record, id, path, file_size);
 }
 
 static void rawphoto_sidecar_task(void *unused)
@@ -1719,7 +2542,13 @@ static void rawphoto_sidecar_task(void *unused)
             if (done >= count)
                 break;
 
-            rawphoto_benchmark_sidecar(&rawphoto_sequence[done]);
+            if (done == 0)
+            {
+                /* Exercise backlog across one 2 s shot interval, outside FIO. */
+                rawphoto_writer_hold_start = rawphoto_usec_timer();
+                msleep(2700);
+                rawphoto_writer_hold_end = rawphoto_usec_timer();
+            }
             __atomic_store_n(&rawphoto_writer_done, done + 1, __ATOMIC_RELEASE);
         }
     }
@@ -1728,12 +2557,12 @@ static void rawphoto_sidecar_task(void *unused)
 static int rawphoto_prepare_writer(void)
 {
     if (!rawphoto_writer_sem)
-        rawphoto_writer_sem = create_named_semaphore("r33_xmp", SEM_CREATE_LOCKED);
+        rawphoto_writer_sem = create_named_semaphore("r34_xmp", SEM_CREATE_LOCKED);
     if (!rawphoto_writer_sem)
         return 0;
     if (!rawphoto_writer_started)
     {
-        uint32_t task = task_create("r33_sidecar", 0x1B, 0x2000,
+        uint32_t task = task_create("r34_sidecar", 0x1B, 0x2000,
                                     rawphoto_sidecar_task, NULL);
         if (!task || task == UINT32_MAX || (task & 1u))
             return 0;
@@ -1757,13 +2586,63 @@ static void rawphoto_collect_frame(int file_number, int rearm)
     struct rawphoto_sequence_record *record = &rawphoto_sequence[rawphoto_sequence_count++];
     memset(record, 0, sizeof(*record));
     record->file = file_number;
+    const volatile struct card_info *card = rawphoto_log.card;
+    record->r47f_eligible = card && get_shooting_card() == rawphoto_log.card &&
+        card->folder_number == rawphoto_r47_arm_folder && card->file_number == file_number &&
+        file_number == rawphoto_sequence_last_file + 1;
     record->bayer_result = rawphoto_bayer_result;
     record->rows = rawphoto_grid_rows;
-    record->photometry_done = rawphoto_photometry_done;
+    if (record->bayer_result == 1 && record->rows == RAWPHOTO_GRID_ROWS)
+    {
+        record->r39_crc = rawphoto_r39_crc((const unsigned char *)&rawphoto_grid,
+                                         sizeof(rawphoto_grid));
+
+        uint32_t r42_start = rawphoto_usec_timer();
+
+        rawphoto_r43_measure(
+            (const uint8_t *)&rawphoto_grid,
+            sizeof(rawphoto_grid),
+            record->rows,
+            record->bayer_result,
+            &record->r42);
+
+        if (record->r42.count == 128u)
+            record->r42.elapsed =
+                rawphoto_usec_timer() - r42_start;
+
+        /* R43 has saved its histogram CRC. Reuse its private workspace. */
+        if (record->r42.count == 128u)
+        {
+            uint32_t start = rawphoto_usec_timer();
+            record->r44_valid = rp44_measure(
+                (const uint8_t *)&rawphoto_grid, sizeof(rawphoto_grid),
+                record->rows, record->bayer_result,
+                &rawphoto_r42_workspace, &record->r44);
+            record->r44_elapsed = rawphoto_usec_timer() - start;
+            if (record->r44_valid)
+            {
+                record->r45_q16 = 0;
+                start = rawphoto_usec_timer();
+                record->r45_valid = rp45_ev_q16(
+                    RAWPHOTO_R45_TEST_REFERENCE, record->r44.corrected[1],
+                    &record->r45_q16);
+                record->r45_elapsed = rawphoto_usec_timer() - start;
+                record->r46_valid = rp46_measure(
+                    &rawphoto_r46_reference, record->r44.corrected[1],
+                    &record->r46_q16);
+                record->r46_ref = rawphoto_r46_reference;
+            }
+        }
+    }
+    record->photometry_done = 0; /* R39: sidecar writer must not run FIO. */
     record->median = rawphoto_green_median;
     record->black_level = rawphoto_black_level;
     record->ev_x100000 = 0;
     record->ack_timer = rawphoto_ack.timer;
+    record->early_rc = rawphoto_early_rc;
+    record->early_equal_groups = rawphoto_compare_early_late();
+    record->early_us = rawphoto_early_us;
+    record->early_base = rawphoto_early_base;
     record->copy_start = rawphoto_grid_start;
     record->copy_elapsed = rawphoto_grid_elapsed;
     record->worker_start = rawphoto_photometry_start;
@@ -1783,6 +2662,10 @@ static void rawphoto_collect_frame(int file_number, int rearm)
     if (rearm && rawphoto_sequence_count < RAWPHOTO_SEQUENCE_SHOTS)
         rawphoto_arm_next_frame();
     record->queued_at = rawphoto_usec_timer();
+
+    if (rawphoto_classic_session >= 2)
+        return;
+
     unsigned depth = rawphoto_sequence_count -
         __atomic_load_n(&rawphoto_writer_done, __ATOMIC_ACQUIRE);
     rawphoto_writer_peak = MAX(rawphoto_writer_peak, depth);
@@ -1793,20 +2676,34 @@ static void rawphoto_collect_frame(int file_number, int rearm)
 static void rawphoto_log_sequence(unsigned id)
 {
     static const char hex[] = "0123456789abcdef";
-    DryosDebugMsg(0, 15, "R33 %08x SEQ count=%d",
+    DryosDebugMsg(0, 15, "R34 %08x SEQ count=%d",
                   id, (int)rawphoto_sequence_count);
-    DryosDebugMsg(0, 15, "R33 %08x QUEUE peak=%d done=%d cap=%d",
+    DryosDebugMsg(0, 15, "R34 %08x QUEUE peak=%d done=%d cap=%d",
                   id, (int)rawphoto_writer_peak,
                   (int)__atomic_load_n(&rawphoto_writer_done, __ATOMIC_ACQUIRE),
                   (int)RAWPHOTO_SEQUENCE_SHOTS);
+    DryosDebugMsg(0, 15, "R34 %08x HOLD start=%08x end=%08x",
+                  id, rawphoto_writer_hold_start, rawphoto_writer_hold_end);
+    int indexed = rawphoto_r47f_baseline_ok &&
+        rawphoto_r47f_index_stable(rawphoto_sequence_last_file);
+    DryosDebugMsg(0, 15, "R47F %08x INDEX ok=%d", id, indexed);
+    int publish = indexed && rawphoto_sequence_count && rawphoto_r48_probe(id);
     for (unsigned frame = 0; frame < rawphoto_sequence_count; frame++)
     {
-        const struct rawphoto_sequence_record *record = &rawphoto_sequence[frame];
-        DryosDebugMsg(0, 15, "R33 %08x FRAME file=%d job=%08x ack=%08x",
+        struct rawphoto_sequence_record *record = &rawphoto_sequence[frame];
+        if (indexed)
+            rawphoto_r47f_resolve(record, id);
+        rawphoto_r47_stage_xmp(record, id, publish);
+        DryosDebugMsg(0, 15, "R37 %08x EARLY file=%d rc=%d groups=%d",
+                      id, record->file, record->early_rc,
+                      record->early_equal_groups);
+        DryosDebugMsg(0, 15, "R37 %08x EARLY us=%d base=%08x",
+                      id, record->early_us, record->early_base);
+        DryosDebugMsg(0, 15, "R34 %08x FRAME file=%d job=%08x ack=%08x",
                       id, record->file, record->job, record->ack_timer);
-        DryosDebugMsg(0, 15, "R33 %08x LOSSLESS status=%08x qty=%08x",
+        DryosDebugMsg(0, 15, "R34 %08x LOSSLESS status=%08x qty=%08x",
                       id, record->status, record->quantity);
-        DryosDebugMsg(0, 15, "R33 %08x BAYER rc=%d file=%d pitch=%d",
+        DryosDebugMsg(0, 15, "R34 %08x BAYER rc=%d file=%d pitch=%d",
                       id, record->bayer_result, record->file, RAWPHOTO_BAYER_PITCH);
         if (record->bayer_result == 1)
         {
@@ -1822,27 +2719,61 @@ static void rawphoto_log_sequence(unsigned id)
                         text[j * 2 + 1] = hex[packed[j] & 15];
                     }
                     text[sizeof(text) - 1] = 0;
-                    DryosDebugMsg(0, 15, "R33 %08x BAYER x=%d y=%d %s",
+                    DryosDebugMsg(0, 15, "R34 %08x BAYER x=%d y=%d %s",
                                   id, rawphoto_region_xy[i][0],
                                   rawphoto_region_xy[i][1] + row, text);
                 }
         }
-        DryosDebugMsg(0, 15, "R33 %08x BENCH rows=%d copy_us=%d copy_at=%08x",
+        DryosDebugMsg(0, 15, "R43 %08x GRID file=%d bytes=%d crc=%08x",
+                      id, record->file,
+                      record->bayer_result == 1 && record->rows == RAWPHOTO_GRID_ROWS ?
+                          (int)sizeof(rawphoto_grid) : 0, record->r39_crc);
+        DryosDebugMsg(0, 15, "R43 %08x BLACK file=%d n=%d p50=%d us=%d",
+                      id, record->file, (int)record->r42.count,
+                      (int)record->r42.p50, (int)record->r42.elapsed);
+        DryosDebugMsg(0, 15, "R43 %08x RANGE min=%d max=%d p10=%d",
+                      id, (int)record->r42.minimum,
+                      (int)record->r42.maximum, (int)record->r42.p10);
+        DryosDebugMsg(0, 15, "R43 %08x TAIL p90=%d p99=%d hist=%08x",
+                      id, (int)record->r42.p90,
+                      (int)record->r42.p99, record->r42.hist_crc);
+        DryosDebugMsg(0, 15, "R44 %08x COMBINED file=%d valid=%d us=%d",
+                      id, record->file, (int)record->r44_valid,
+                      (int)record->r44_elapsed);
+        if (record->r44_valid)
+        {
+            DryosDebugMsg(0, 15, "R44 %08x BLACK measured=%d reference_r43=%d",
+                          id, (int)record->r44.black, (int)record->r42.p50);
+            DryosDebugMsg(0, 15, "R44 %08x RAW p10=%d p50=%d p90=%d p99=%d",
+                          id, (int)record->r44.raw[0], (int)record->r44.raw[1],
+                          (int)record->r44.raw[2], (int)record->r44.raw[3]);
+            DryosDebugMsg(0, 15, "R44 %08x NET p10=%d p50=%d p90=%d p99=%d",
+                          id, (int)record->r44.corrected[0], (int)record->r44.corrected[1],
+                          (int)record->r44.corrected[2], (int)record->r44.corrected[3]);
+            DryosDebugMsg(0, 15, "R45 %08x EV valid=%d ref=%d p50=%d q16=%d us=%d",
+                          id, (int)record->r45_valid, (int)RAWPHOTO_R45_TEST_REFERENCE,
+                          (int)record->r44.corrected[1], (int)record->r45_q16,
+                          (int)record->r45_elapsed);
+            DryosDebugMsg(0, 15, "R46 %08x REL file=%d valid=%d ref=%d q16=%d",
+                          id, record->file, (int)record->r46_valid,
+                          (int)record->r46_ref, (int)record->r46_q16);
+        }
+        DryosDebugMsg(0, 15, "R34 %08x BENCH rows=%d copy_us=%d copy_at=%08x",
                       id, (int)record->rows, (int)record->copy_elapsed, record->copy_start);
-        DryosDebugMsg(0, 15, "R33 %08x BENCH done=%d green_p50=%d cpu_us=%d",
+        DryosDebugMsg(0, 15, "R34 %08x BENCH done=%d green_p50=%d cpu_us=%d",
                       id, record->photometry_done, (int)record->median,
                       (int)record->worker_elapsed);
-        DryosDebugMsg(0, 15, "R33 %08x BENCH worker_at=%08x", id, record->worker_start);
-        DryosDebugMsg(0, 15, "R33 %08x EV black=%d correction=%d",
+        DryosDebugMsg(0, 15, "R34 %08x BENCH worker_at=%08x", id, record->worker_start);
+        DryosDebugMsg(0, 15, "R34 %08x EV black=%d correction=%d",
                       id, (int)record->black_level, record->ev_x100000);
-        DryosDebugMsg(0, 15, "R33 %08x XMP rc=%d bytes=%d us=%d",
+        DryosDebugMsg(0, 15, "R34 %08x XMP rc=%d bytes=%d us=%d",
                       id, record->sidecar_result, (int)record->sidecar_bytes,
                       (int)record->sidecar_elapsed);
-        DryosDebugMsg(0, 15, "R33 %08x XMP start=%08x export=%d",
+        DryosDebugMsg(0, 15, "R34 %08x XMP start=%08x export=%d",
                       id, record->sidecar_at, record->via_export);
-        DryosDebugMsg(0, 15, "R33 %08x FIO queued=%08x check=%d create=%d",
+        DryosDebugMsg(0, 15, "R34 %08x FIO queued=%08x check=%d create=%d",
                       id, record->queued_at, (int)record->check_us, (int)record->create_us);
-        DryosDebugMsg(0, 15, "R33 %08x FIO write=%d close=%d",
+        DryosDebugMsg(0, 15, "R34 %08x FIO write=%d close=%d",
                       id, (int)record->write_us, (int)record->close_us);
     }
 }
@@ -1869,26 +2800,377 @@ static int rawphoto_check_sidecar_path(const struct card_info *card, unsigned id
            size == sizeof(probe) - 1 && !removed ? 1 : -3;
 }
 
-static void rawphoto_arm(int unused)
+
+/* C03: one reusable slot, no global session timeout.
+ * Runs in the existing arm task, holding rawphoto_log_sem.
+ * Return 0: continue; 2: stop; -1: guard failure.
+ */
+static int rawphoto_adaptive_capture(
+    struct rp_adaptive_storage *storage,
+    const struct rawphoto_sequence_record *record,
+    int low)
 {
-    (void) unused;
+    unsigned i = storage->count;
+    uint32_t bytes = 0;
+    unsigned net = record->r44.corrected[1];
+
+    if (!record->r44_valid ||
+        (!low && (!record->r46_valid || !net)) ||
+        net > 16383u ||
+        record->r44.black <= 0 ||
+        record->r44.black >= 15000 ||
+        !rawphoto_auto_identity(record->file) ||
+        FIO_GetFileSize(record->r47_cr2, &bytes) ||
+        !bytes ||
+        !rawphoto_auto_identity(record->file))
+        return 0;
+
+    unsigned old_capacity = storage->capacity;
+
+    if (i == (unsigned)-1 ||
+        !rp_adaptive_storage_reserve(
+            storage, i + 1,
+            rawphoto_adaptive_allocate,
+            rawphoto_adaptive_release))
+    {
+        storage->oom = 1;
+
+        DryosDebugMsg(0, 15,
+            "AD05 %08x OOM count=%d capacity=%d",
+            rawphoto_log.id, i, storage->capacity);
+
+        return 0;
+    }
+
+    if (storage->capacity != old_capacity)
+        DryosDebugMsg(0, 15,
+            "AD05 %08x GROW old=%d new=%d bytes=%d",
+            rawphoto_log.id, old_capacity,
+            storage->capacity,
+            (int)(storage->capacity *
+                  rp_adaptive_bytes_per_frame()));
+
+    if (!rawphoto_auto_identity(record->file))
+        return 0;
+
+    storage->frames[i].file = record->file;
+    storage->frames[i].bytes = bytes;
+
+    memcpy(storage->frames[i].cr2,
+           record->r47_cr2,
+           sizeof(record->r47_cr2));
+
+    /* Keep frame identity and position even when excluded. */
+    storage->p50[i] = low ? 0u : net;
+    storage->count++;
+
+    DryosDebugMsg(0, 15,
+        "AD03 %08x CAP file=%d p50=%d count=%d",
+        rawphoto_log.id, record->file, net,
+        storage->count);
+
+    return 1;
+}
+
+static int rawphoto_adaptive_finish(
+    struct rp_adaptive_storage *storage)
+{
+    unsigned n = storage->count;
+    unsigned id = rawphoto_log.id;
+
+    if (!n)
+        return 1;
+
+    /* Validate the complete batch before the first publication. */
+    for (unsigned i = 0; i < n; ++i)
+    {
+        if (!rawphoto_adaptive_identity(
+                storage->frames[i].cr2,
+                storage->frames[i].bytes))
+            return 0;
+    }
+
+    int cuts = rp_low_signal_fit(
+        storage->p50, n,
+        storage->ev,
+        storage->corr,
+        storage->cuts,
+        rawphoto_adaptive_session_window,
+        rawphoto_adaptive_session_guard);
+
+    if (cuts < 0)
+        return 0;
+
+    unsigned published = 0;
+    unsigned preserved = 0;
+    unsigned skipped = 0;
+
+    for (unsigned i = 0; i < n; ++i)
+    {
+        if (!rawphoto_adaptive_identity(
+                storage->frames[i].cr2,
+                storage->frames[i].bytes))
+            break;
+
+        if (!storage->p50[i])
+        {
+            ++skipped;
+            continue;
+        }
+
+        struct rawphoto_sequence_record *r =
+            &rawphoto_sequence[0];
+
+        memset(r, 0, sizeof(*r));
+        r->file = storage->frames[i].file;
+        r->r46_valid = 1;
+        r->r44.corrected[1] = storage->p50[i];
+
+        memcpy(r->r47_cr2,
+               storage->frames[i].cr2,
+               sizeof(r->r47_cr2));
+
+        float q = storage->corr[i] * 65536.0f;
+        r->r46_q16 = (int32_t)(
+            q >= 0.0f ? q + 0.5f : q - 0.5f);
+
+        rawphoto_adaptive_expected_bytes =
+            storage->frames[i].bytes;
+
+        rawphoto_auto_publish_result = -99;
+
+        rawphoto_r47_stage_xmp(r, id, 1);
+
+        DryosDebugMsg(0, 15,
+            "AD03 %08x XMP file=%d cut=%d ev100k=%d stage=%d publish=%d",
+            id, r->file, storage->cuts[i],
+            r->ev_x100000, r->sidecar_result,
+            rawphoto_auto_publish_result);
+
+        if (r->sidecar_result != 1)
+            break;
+
+        if (rawphoto_auto_publish_result == 1)
+            ++published;
+        else if (rawphoto_auto_publish_result == 2)
+            ++preserved;
+        else
+            break;
+
+        rawphoto_ui_record_publish(rawphoto_auto_publish_result);
+
+        msleep(5);
+    }
+
+    DryosDebugMsg(0, 15,
+        "AD03 %08x FINISH n=%d cuts=%d published=%d preserved=%d skipped=%d",
+        id, n, cuts, published, preserved, skipped);
+
+    return published + preserved + skipped == n;
+}
+
+static int rawphoto_auto_step(
+    struct rp_adaptive_storage *storage)
+{
+    if (storage->oom)
+        return -1;
+
+    const volatile struct card_info *card = rawphoto_log.card;
+
+    if (ml_shutdown_requested || lv ||
+        !card || get_shooting_card() != rawphoto_log.card ||
+        card->folder_number != rawphoto_r47_arm_folder ||
+        !rawphoto_r47f_baseline_ok)
+        return -1;
+
+    const int before = rawphoto_log.file_before;
+    const int file = card->file_number;
+    const unsigned ack =
+        __atomic_load_n(&rawphoto_ack_state, __ATOMIC_ACQUIRE);
+    const unsigned lossless =
+        __atomic_load_n(&rawphoto_lossless_state, __ATOMIC_ACQUIRE);
+
+    if (file < before || file > before + 1)
+        return -1;
+
+    if (lens_info.job_state)
+    {
+        rawphoto_auto_idle_since = 0;
+        return 0;
+    }
+
+    if (file == before && ack == RAWPHOTO_ACK_ARMED &&
+        lossless == RAWPHOTO_ACK_ARMED)
+    {
+        rawphoto_auto_idle_since = 0;
+        return rawphoto_auto_stop_requested ? 2 : 0;
+    }
+
+    const unsigned now = (unsigned)get_ms_clock();
+
+    if (!rawphoto_auto_idle_since)
+        rawphoto_auto_idle_since = now;
+
+    const unsigned elapsed = now - rawphoto_auto_idle_since;
+
+    /* Timeout applies only to an incomplete frame, not the session. */
+    if (elapsed >= 20000u)
+        return -1;
+
+    if (file != before + 1 ||
+        lossless != RAWPHOTO_ACK_READY ||
+        elapsed < 200u)
+        return 0;
+
+    if (!rawphoto_auto_identity(file))
+        return -1;
+
+    rawphoto_collect_frame(file, 0);
+
+    if (rawphoto_sequence_count != 1)
+        return -1;
+
+    struct rawphoto_sequence_record *record = &rawphoto_sequence[0];
+
+    if (!record->r47f_eligible ||
+        !rawphoto_r47f_index_stable(file))
+        return -1;
+
+    rawphoto_r47f_resolve(record, rawphoto_log.id);
+
+    if (!record->r47_cr2[0])
+        return -1;
+
+    if (!rawphoto_auto_probe_ok)
+        rawphoto_auto_probe_ok =
+            rawphoto_r48_probe(rawphoto_log.id);
+
+    if (!rawphoto_auto_probe_ok ||
+        !rawphoto_auto_identity(file))
+        return -1;
+
+    /*
+     * A valid near-black measurement is not a capture error.
+     * All file identity and acquisition guards remain active.
+     */
+    const int low =
+        record->r44_valid &&
+        record->r44.black > 0 &&
+        record->r44.black < 15000 &&
+        rp_low_signal(record->r44.corrected[1]);
+
+    if (rawphoto_classic_session == 3)
+    {
+        if (!rawphoto_adaptive_capture(storage, record, low))
+            return -1;
+
+        rawphoto_ui_record_frame();
+
+    }
+    else if (low)
+    {
+        uint32_t bytes = 0;
+
+        if (FIO_GetFileSize(record->r47_cr2, &bytes) ||
+            !bytes ||
+            !rawphoto_auto_identity(file))
+            return -1;
+
+        rawphoto_ui_record_frame();
+    }
+    else
+    {
+        rawphoto_auto_publish_result = -99;
+
+        rawphoto_r47_stage_xmp(record, rawphoto_log.id, 1);
+
+        DryosDebugMsg(0, 15,
+            "CL03 %08x FRAME file=%d stage=%d publish=%d",
+            rawphoto_log.id, file, record->sidecar_result,
+            rawphoto_auto_publish_result);
+
+        /* rc=2: an existing XMP was preserved. */
+        if (record->sidecar_result != 1 ||
+            (rawphoto_auto_publish_result != 1 &&
+             rawphoto_auto_publish_result != 2))
+            return -1;
+
+        rawphoto_ui_record_frame();
+        rawphoto_ui_record_publish(rawphoto_auto_publish_result);
+    }
+
+    if (low)
+    {
+        __atomic_add_fetch(&rawphoto_ui_skipped, 1,
+                           __ATOMIC_RELAXED);
+
+        DryosDebugMsg(0, 15,
+            "LSG01 %08x SKIP file=%d p50=%d p90=%d p99=%d black=%d",
+            rawphoto_log.id, file,
+            (int)record->r44.corrected[1],
+            (int)record->r44.corrected[2],
+            (int)record->r44.corrected[3],
+            (int)record->r44.black);
+    }
+
+    if (rawphoto_auto_stop_requested)
+        return 2;
+
+    if (!rawphoto_auto_identity(file))
+        return -1;
+
+    /* Rebase the validated CR2 identity window. */
+    rawphoto_log.file_before = file;
+    rawphoto_sequence_last_file = file;
+    rawphoto_r47f_snapshot(rawphoto_log.id);
+
+    if (!rawphoto_r47f_baseline_ok ||
+        !rawphoto_auto_identity(file))
+        return -1;
+
+    rawphoto_sequence_count = 0;
+    rawphoto_r46_reference = 0;
+    rawphoto_auto_idle_since = 0;
+
+    rawphoto_arm_next_frame();
+
+    DryosDebugMsg(0, 15,
+        "CL03 %08x REARM file=%d",
+        rawphoto_log.id, file);
+
+    return 0;
+}
+
+static void rawphoto_arm_session(int classic)
+{
+    struct rp_adaptive_storage adaptive = {0};
+
     if (!rawphoto_lock())
         return;
+
+    if (classic >= 2 &&
+        (lens_info.job_state || lv || ml_shutdown_requested))
+    {
+        give_semaphore(rawphoto_log_sem);
+        NotifyBox(4000, "Classic Auto: camera busy or LV");
+        return;
+    }
 
     if (rawphoto_log.logger)
     {
         give_semaphore(rawphoto_log_sem);
-        NotifyBox(3000, "R33 already armed or restore pending");
+        NotifyBox(3000, "R34 already armed or restore pending");
         return;
     }
 
     uintptr_t state = rawphoto_logger();
     int original = rawphoto_store_level(state);
+    int original00 = rawphoto_r40_level00(state);
     struct card_info *card = get_shooting_card();
-    if (original < 0 || !card)
+    if (original < 0 || original00 < 0 || !card)
     {
         give_semaphore(rawphoto_log_sem);
-        NotifyBox(5000, "R33 logger or shooting card unavailable");
+        NotifyBox(5000, "R34 logger or shooting card unavailable");
         return;
     }
 
@@ -1897,23 +3179,23 @@ static void rawphoto_arm(int unused)
         !rawphoto_install_mocom())
     {
         give_semaphore(rawphoto_log_sem);
-        NotifyBox(5000, "R33 MOCom guard failed");
+        NotifyBox(5000, "R34 MOCom guard failed");
         return;
     }
 
     if (!rawphoto_prepare_writer())
     {
         give_semaphore(rawphoto_log_sem);
-        NotifyBox(5000, "R33 XMP worker unavailable or still busy");
+        NotifyBox(5000, "R34 XMP worker unavailable or still busy");
         return;
     }
     unsigned id = (unsigned)get_ms_clock();
     int fio_probe = rawphoto_check_sidecar_path(card, id);
-    DryosDebugMsg(0, 15, "R33 %08x FIO probe=%d drive=%s", id, fio_probe, card->drive_letter);
+    DryosDebugMsg(0, 15, "R34 %08x FIO probe=%d drive=%s", id, fio_probe, card->drive_letter);
     if (fio_probe != 1)
     {
         give_semaphore(rawphoto_log_sem);
-        NotifyBox(6000, "R33 XMP test failed (%d)", fio_probe);
+        NotifyBox(6000, "R34 XMP test failed (%d)", fio_probe);
         return;
     }
 
@@ -1921,8 +3203,13 @@ static void rawphoto_arm(int unused)
     rawphoto_log.id = id;
     rawphoto_log.card = card;
     rawphoto_log.file_before = card->file_number;
+    rawphoto_r47_arm_folder = ((const volatile struct card_info *)card)->folder_number;
+    rawphoto_r47f_snapshot(id);
     rawphoto_log.original = original;
     rawphoto_log.arm_rc = 0;
+    rawphoto_log.r40_original00 = original00;
+    rawphoto_log.r40_armed00 = original00;
+    rawphoto_log.r40_arm_rc00 = 0;
     rawphoto_log.idle.valid = 0;
     rawphoto_log.review.valid = 0;
     rawphoto_log.change_count = 0;
@@ -1936,38 +3223,170 @@ static void rawphoto_arm(int unused)
     if (target != original)
         rawphoto_log.arm_rc = call("dmstore", RAWPHOTO_CLASS_SHTSS, target);
     rawphoto_log.armed = rawphoto_store_level(state);
-    if (rawphoto_log.armed != target)
+    int target00 = MIN(original00, 3);
+    /* Only the historically tested class 00, never the all-class 0xff. */
+    if (rawphoto_log.armed == target && target00 != original00 &&
+        rawphoto_r40_level00(state) == original00)
+        rawphoto_log.r40_arm_rc00 = call("dmstore", 0, target00);
+    rawphoto_log.r40_armed00 = rawphoto_r40_level00(state);
+    DryosDebugMsg(0, 15, "R40 %08x ARM C00 orig=%d armed=%d rc=%d",
+                  id, original00, rawphoto_log.r40_armed00, rawphoto_log.r40_arm_rc00);
+    if (rawphoto_log.armed != target || rawphoto_log.r40_armed00 != target00)
     {
         int restored = rawphoto_restore("ARM_FAIL", rawphoto_log.file_before);
         give_semaphore(rawphoto_log_sem);
         if (restored)
-            NotifyBox(5000, "R33 %08x arm failed, restored", id);
+            NotifyBox(5000, "R34 %08x arm failed, restored", id);
         return;
     }
 
+    rawphoto_classic_session = classic;
+
+    if (classic == 3)
+    {
+        rawphoto_adaptive_session_window =
+            rawphoto_adaptive_windows[
+                COERCE(rawphoto_adaptive_window_choice, 0, 6)];
+
+        int guard_tenths =
+            rawphoto_adaptive_guard_tenths[
+                COERCE(rawphoto_adaptive_guard_choice, 0, 6)];
+
+        rawphoto_adaptive_session_guard =
+            (float)guard_tenths / 10.0f;
+
+        DryosDebugMsg(0, 15,
+            "AD04 %08x CONFIG window=%d guard10=%d",
+            id, (int)rawphoto_adaptive_session_window,
+            guard_tenths);
+    }
+
+    rawphoto_adaptive_abort = 0;
+    rawphoto_auto_stop_requested = 0;
+    rawphoto_auto_probe_ok = 0;
+    rawphoto_auto_publish_result = -99;
+    rawphoto_auto_idle_since = 0;
+    rawphoto_classic_session_target =
+        COERCE(rawphoto_classic_target, -8, -1);
+
+    DryosDebugMsg(0, 15,
+        "CL01 %08x ARM mode=%d target=%d",
+        id, classic, rawphoto_classic_session_target);
+
+    rawphoto_r46_reference = 0;
     rawphoto_sequence_count = 0;
     rawphoto_writer_peak = 0;
+    rawphoto_writer_hold_start = 0;
+    rawphoto_writer_hold_end = 0;
     __atomic_store_n(&rawphoto_writer_published, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&rawphoto_writer_done, 0, __ATOMIC_RELEASE);
     rawphoto_init_grid_positions();
     rawphoto_sequence_last_file = rawphoto_log.file_before;
     rawphoto_arm_next_frame();
-    DryosDebugMsg(0, 15, "R33 %08x ARM A5 orig=%d armed=%d file=%d",
+    DryosDebugMsg(0, 15, "R34 %08x ARM A5 orig=%d armed=%d file=%d",
                   id, original, rawphoto_log.armed, rawphoto_log.file_before);
-    NotifyBox(4000, "R33 %08x armed for 10 shots, 60s", id);
+    if (classic >= 2)
+    {
+        __atomic_store_n(&rawphoto_classic_ui_on, 1,
+                         __ATOMIC_RELEASE);
+        rawphoto_ui_set_state(RP_UI_CAPTURING);
+    }
+    else
+        NotifyBox(4000, "R34 %08x armed for 10 shots, 60s", id);
     give_semaphore(rawphoto_log_sem);
 
     for (;;)
     {
         msleep(5);
         if (!rawphoto_lock())
+        {
+            rp_adaptive_storage_release(
+                &adaptive, rawphoto_adaptive_release);
             return;
+        }
 
         int pending = rawphoto_log.logger && rawphoto_log.id == id;
         if (!pending)
         {
+            rp_adaptive_storage_release(
+                &adaptive, rawphoto_adaptive_release);
             give_semaphore(rawphoto_log_sem);
             return;
+        }
+
+        if (classic >= 2)
+        {
+            int result = rawphoto_auto_step(&adaptive);
+
+            if (result != 0)
+            {
+                rawphoto_disarm_ack();
+
+                if (__atomic_load_n(&rawphoto_ack_state,
+                        __ATOMIC_ACQUIRE) == RAWPHOTO_ACK_WRITING ||
+                    __atomic_load_n(&rawphoto_lossless_state,
+                        __ATOMIC_ACQUIRE) == RAWPHOTO_ACK_WRITING)
+                {
+                    rawphoto_auto_stop_requested = 1;
+                    give_semaphore(rawphoto_log_sem);
+                    continue;
+                }
+
+                if (classic == 3 && result == 2 &&
+                    !adaptive.oom &&
+                    !rawphoto_adaptive_abort)
+                {
+                    rawphoto_ui_set_state(RP_UI_EXPORTING);
+
+                    if (!rawphoto_adaptive_finish(&adaptive))
+                        result = -1;
+                }
+
+                if (classic == 3)
+                {
+                    if (adaptive.oom)
+                        result = -1;
+
+                    DryosDebugMsg(0, 15,
+                        "AD05 %08x RELEASE count=%d capacity=%d oom=%d",
+                        id, adaptive.count,
+                        adaptive.capacity, adaptive.oom);
+
+                    rp_adaptive_storage_release(
+                        &adaptive, rawphoto_adaptive_release);
+                }
+
+                int restored = rawphoto_restore(
+                    result == 2 ? "AUTO_STOP" : "AUTO_GUARD",
+                    rawphoto_sequence_last_file);
+
+                rawphoto_ui_set_state(
+                    restored && result == 2 &&
+                    !(classic == 3 && rawphoto_adaptive_abort)
+                    ? RP_UI_COMPLETED : RP_UI_ABORTED);
+
+                DryosDebugMsg(0, 15,
+                    "CL03 %08x STOP result=%d restored=%d",
+                    id, result, restored);
+
+                /* Normal sessions do not create Canon log files.
+                 * Keep diagnostic dumps on abnormal termination.
+                 * Logger restoration and manual Debug export are unchanged.
+                 */
+                if (restored && !ml_shutdown_requested &&
+                    (result != 2 ||
+                     (classic == 3 && rawphoto_adaptive_abort)))
+                {
+                    call("dumpf");
+                    NotifyBox(5000, "Post Deflicker aborted");
+                }
+
+                give_semaphore(rawphoto_log_sem);
+                return;
+            }
+
+            give_semaphore(rawphoto_log_sem);
+            continue;
         }
 
         if ((unsigned)get_ms_clock() - id >= RAWPHOTO_TIMEOUT_MS)
@@ -1975,7 +3394,7 @@ static void rawphoto_arm(int unused)
             int restored = rawphoto_restore("TIMEOUT", rawphoto_log.card->file_number);
             give_semaphore(rawphoto_log_sem);
             if (restored)
-                NotifyBox(5000, "R33 %08x timeout, restored", id);
+                NotifyBox(5000, "R34 %08x timeout, restored", id);
             return;
         }
         int gui = gui_state;
@@ -2027,6 +3446,113 @@ static void rawphoto_arm(int unused)
     }
 }
 
+static void rawphoto_arm(int unused)
+{
+    (void) unused;
+    rawphoto_arm_session(0);
+}
+
+static void rawphoto_classic_arm(int unused)
+{
+    (void) unused;
+    rawphoto_arm_session(1);
+}
+
+static void rawphoto_classic_auto_arm(int unused)
+{
+    (void) unused;
+    rawphoto_arm_session(
+        rawphoto_adaptive_mode ? 3 : 2);
+}
+
+static void rawphoto_classic_auto_stop(int unused)
+{
+    (void) unused;
+
+    if (!rawphoto_lock())
+        return;
+
+    if (rawphoto_log.logger && rawphoto_classic_session >= 2)
+        rawphoto_auto_stop_requested = 1;
+
+    give_semaphore(rawphoto_log_sem);
+}
+
+/* C06: asynchronous dispatcher without gui_stop_menu().
+ * Keep the existing capture backend and menu host untouched.
+ */
+static int rawphoto_classic_menu_arm_active;
+static int rawphoto_classic_menu_stop_active;
+
+static void rawphoto_classic_menu_task(void *arg)
+{
+    if (arg)
+    {
+        rawphoto_classic_auto_stop(0);
+
+        __atomic_store_n(
+            &rawphoto_classic_menu_stop_active, 0,
+            __ATOMIC_RELEASE);
+    }
+    else
+    {
+        powersave_prohibit();
+
+        rawphoto_classic_auto_arm(0);
+
+        unsigned state = rawphoto_ui_get_state();
+
+        if (state == RP_UI_ARMING ||
+            state == RP_UI_CAPTURING ||
+            state == RP_UI_EXPORTING)
+            rawphoto_ui_set_state(RP_UI_ABORTED);
+
+        powersave_permit();
+
+        __atomic_store_n(
+            &rawphoto_classic_menu_arm_active, 0,
+            __ATOMIC_RELEASE);
+    }
+}
+
+MENU_SELECT_FUNC(rawphoto_classic_toggle_select)
+{
+    (void) priv;
+    (void) delta;
+
+    int stop = __atomic_load_n(
+        &rawphoto_classic_ui_on, __ATOMIC_ACQUIRE);
+
+    int *busy = stop
+        ? &rawphoto_classic_menu_stop_active
+        : &rawphoto_classic_menu_arm_active;
+
+    int expected = 0;
+
+    if (!__atomic_compare_exchange_n(
+            busy, &expected, 1, 0,
+            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return;
+
+    if (!stop)
+        rawphoto_ui_reset(RP_UI_ARMING);
+
+    uint32_t task = task_create(
+        stop ? "cl06_stop" : "cl06_arm",
+        0x1a, 0x8000,
+        rawphoto_classic_menu_task,
+        (void *)(uintptr_t)stop);
+
+    if (!task || task == UINT32_MAX || (task & 1u))
+    {
+        if (!stop)
+            rawphoto_ui_set_state(RP_UI_ABORTED);
+
+        __atomic_store_n(busy, 0, __ATOMIC_RELEASE);
+        NotifyBox(3000, "Classic: task unavailable");
+    }
+}
+
 static void rawphoto_cancel(int unused)
 {
     (void) unused;
@@ -2035,12 +3561,22 @@ static void rawphoto_cancel(int unused)
 
     unsigned id = rawphoto_log.id;
     int pending = rawphoto_log.logger != 0;
+
+    if (pending && rawphoto_classic_session >= 2)
+    {
+        if (rawphoto_classic_session == 3)
+            rawphoto_adaptive_abort = 1;
+        rawphoto_auto_stop_requested = 1;
+        give_semaphore(rawphoto_log_sem);
+        return;
+    }
+
     int restored = pending && rawphoto_restore("CANCEL", rawphoto_log.card->file_number);
     give_semaphore(rawphoto_log_sem);
     if (restored)
-        NotifyBox(5000, "R33 %08x cancelled, restored", id);
+        NotifyBox(5000, "R34 %08x cancelled, restored", id);
     else if (!pending)
-        NotifyBox(3000, "R33 idle");
+        NotifyBox(3000, "R34 idle");
 }
 
 static void rawphoto_export(int unused)
@@ -2051,11 +3587,19 @@ static void rawphoto_export(int unused)
 
     unsigned id = rawphoto_log.id;
     struct card_info *card = get_shooting_card();
+
+    if (rawphoto_log.logger && rawphoto_classic_session >= 2)
+    {
+        give_semaphore(rawphoto_log_sem);
+        NotifyBox(3000, "Use Post Deflicker OFF");
+        return;
+    }
+
     if (!rawphoto_log.logger || !card || card != rawphoto_log.card ||
         card->file_number == rawphoto_log.file_before)
     {
         give_semaphore(rawphoto_log_sem);
-        NotifyBox(5000, "R33 requires an armed shot on the same card");
+        NotifyBox(5000, "R34 requires an armed shot on the same card");
         return;
     }
 
@@ -2067,7 +3611,7 @@ static void rawphoto_export(int unused)
         if (rawphoto_usec_timer() - drain_start >= 20000000u)
         {
             give_semaphore(rawphoto_log_sem);
-            NotifyBox(5000, "R33 XMP pending, retry export");
+            NotifyBox(5000, "R34 XMP pending, retry export");
             return;
         }
         msleep(20);
@@ -2078,35 +3622,35 @@ static void rawphoto_export(int unused)
         return;
     }
 
-    DryosDebugMsg(0, 15, "R33 %08x WR33 idle valid=%d ms=%08x file=%d word=%08x",
+    DryosDebugMsg(0, 15, "R34 %08x WR34 idle valid=%d ms=%08x file=%d word=%08x",
                   id, rawphoto_log.idle.valid, rawphoto_log.idle.timestamp,
                   rawphoto_log.idle.file_number, rawphoto_log.idle.address_word);
-    DryosDebugMsg(0, 15, "R33 %08x WR33 QR valid=%d ms=%08x file=%d word=%08x",
+    DryosDebugMsg(0, 15, "R34 %08x WR34 QR valid=%d ms=%08x file=%d word=%08x",
                   id, rawphoto_log.review.valid, rawphoto_log.review.timestamp,
                   rawphoto_log.review.file_number, rawphoto_log.review.address_word);
-    DryosDebugMsg(0, 15, "R33 %08x WR33 timeline count=%d dropped=%d",
+    DryosDebugMsg(0, 15, "R34 %08x WR34 timeline count=%d dropped=%d",
                   id, (int)rawphoto_log.change_count, (int)rawphoto_log.dropped_changes);
     for (unsigned i = 0; i < rawphoto_log.change_count; i++)
     {
         const struct rawphoto_writer_sample *sample = &rawphoto_log.changes[i];
-        DryosDebugMsg(0, 15, "R33 %08x WR33 change=%d ms=%08x file=%d word=%08x",
+        DryosDebugMsg(0, 15, "R34 %08x WR34 change=%d ms=%08x file=%d word=%08x",
                       id, (int)i, sample->timestamp, sample->file_number,
                       sample->address_word);
     }
     const struct rawphoto_mpu_snapshot *mpu = &rawphoto_log.mpu;
-    DryosDebugMsg(0, 15, "R33 %08x MPU terminal=%d ms=%08x file=%d word=%08x",
+    DryosDebugMsg(0, 15, "R34 %08x MPU terminal=%d ms=%08x file=%d word=%08x",
                   id, mpu->terminal.valid, mpu->terminal.timestamp,
                   mpu->terminal.file_number, mpu->terminal.address_word);
     if (mpu->terminal.valid)
     {
-        DryosDebugMsg(0, 15, "R33 %08x CPU midr=%08x mpidr=%08x cpsr=%08x",
+        DryosDebugMsg(0, 15, "R34 %08x CPU midr=%08x mpidr=%08x cpsr=%08x",
                       id, mpu->midr, mpu->mpidr, mpu->cpsr);
-        DryosDebugMsg(0, 15, "R33 %08x MPU sctlr=%08x mpuir=%08x count=%d",
+        DryosDebugMsg(0, 15, "R34 %08x MPU sctlr=%08x mpuir=%08x count=%d",
                       id, mpu->sctlr, mpu->mpuir, (int)mpu->count);
         for (unsigned i = 0; i < mpu->count; i++)
         {
             const struct rawphoto_mpu_region *region = &mpu->region[i];
-            DryosDebugMsg(0, 15, "R33 %08x MPU region=%d base=%08x size=%08x access=%08x",
+            DryosDebugMsg(0, 15, "R34 %08x MPU region=%d base=%08x size=%08x access=%08x",
                           id, (int)i, region->base, region->size, region->access);
         }
     }
@@ -2116,33 +3660,281 @@ static void rawphoto_export(int unused)
     rawphoto_log_mocom(id, "QR", &rawphoto_log.mocom_review);
     rawphoto_log_mocom(id, "export", &mocom_export);
     unsigned ack_state = __atomic_load_n(&rawphoto_ack_state, __ATOMIC_ACQUIRE);
-    DryosDebugMsg(0, 15, "R33 %08x ACK state=%d terminal_us=%08x",
+    DryosDebugMsg(0, 15, "R34 %08x ACK state=%d terminal_us=%08x",
                   id, (int)ack_state, rawphoto_log.terminal_timer);
     if (ack_state == RAWPHOTO_ACK_READY)
     {
-        DryosDebugMsg(0, 15, "R33 %08x ACK us=%08x object=%08x mpidr=%08x cpsr=%08x",
+        DryosDebugMsg(0, 15, "R34 %08x ACK us=%08x object=%08x mpidr=%08x cpsr=%08x",
                       id, rawphoto_ack.timer, rawphoto_ack.payload,
                       rawphoto_ack.mpidr, rawphoto_ack.cpsr);
-        DryosDebugMsg(0, 15, "R33 %08x CAPC fields=%d dest=%08x valid=%08x writer=%08x",
+        DryosDebugMsg(0, 15, "R34 %08x CAPC fields=%d dest=%08x valid=%08x writer=%08x",
                       id, rawphoto_ack.fields_valid, rawphoto_ack.destination,
                       rawphoto_ack.capture_valid, rawphoto_ack.writer_word);
     }
     rawphoto_log_sequence(id);
-    DryosDebugMsg(0, 15, "RAWPHOTO01 R33 MOCOM DUMPF %08x clock=%08x",
+    DryosDebugMsg(0, 15, "RAWPHOTO01 R34 MOCOM DUMPF %08x clock=%08x",
                   id, (unsigned)get_ms_clock());
     int rc = call("dumpf");
-    NotifyBox(8000, "R33 %08x dumpf rc=%d A5=%d", id, rc, rawphoto_log.original);
+    NotifyBox(8000, "R34 %08x dumpf rc=%d A5=%d", id, rc, rawphoto_log.original);
     give_semaphore(rawphoto_log_sem);
 }
+
+/* C01: normal Shoot menu, bounded manual session. */
+/* UX03-A02: mode-specific native submenu visibility. */
+extern struct menu_entry rawphoto_classic_children[];
+
+enum
+{
+    RP_DF_MODE = 0,
+    RP_DF_TARGET,
+    RP_DF_SMOOTHING,
+    RP_DF_SCENE_GUARD
+};
+
+static void rawphoto_mode_visibility(void)
+{
+    const int adaptive = !!rawphoto_adaptive_mode;
+
+    rawphoto_classic_children[RP_DF_TARGET].shidden = adaptive;
+    rawphoto_classic_children[RP_DF_SMOOTHING].shidden = !adaptive;
+    rawphoto_classic_children[RP_DF_SCENE_GUARD].shidden = !adaptive;
+}
+
+static MENU_SELECT_FUNC(rawphoto_adaptive_mode_select)
+{
+    (void)priv;
+    (void)delta;
+
+    if (__atomic_load_n(&rawphoto_classic_ui_on,
+                        __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&rawphoto_classic_menu_arm_active,
+                        __ATOMIC_ACQUIRE))
+        return;
+
+    rawphoto_adaptive_mode = !rawphoto_adaptive_mode;
+    rawphoto_mode_visibility();
+    rawphoto_ui_reset(RP_UI_READY);
+}
+
+
+static MENU_UPDATE_FUNC(rawphoto_adaptive_mode_update)
+{
+    int locked =
+        __atomic_load_n(&rawphoto_classic_ui_on,
+                        __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&rawphoto_classic_menu_arm_active,
+                        __ATOMIC_ACQUIRE);
+
+    MENU_SET_ENABLED(!locked);
+
+    if (locked)
+    {
+        MENU_SET_VALUE("%s (Locked)",
+            rawphoto_adaptive_mode ? "Adaptive" : "Classic");
+
+        MENU_SET_WARNING(MENU_WARN_INFO,
+            "Turn Post Deflicker OFF to change mode.");
+    }
+}
+
+static MENU_SELECT_FUNC(rawphoto_fixed_setting_select)
+{
+    (void)priv;
+    (void)delta;
+}
+
+static int rawphoto_adaptive_settings_locked(void)
+{
+    return __atomic_load_n(&rawphoto_classic_ui_on,
+                           __ATOMIC_ACQUIRE) ||
+           __atomic_load_n(&rawphoto_classic_menu_arm_active,
+                           __ATOMIC_ACQUIRE);
+}
+
+static MENU_SELECT_FUNC(rawphoto_adaptive_setting_select)
+{
+    if (rawphoto_adaptive_settings_locked() || !delta)
+        return;
+
+    int *choice = (int *)priv;
+
+    if (choice != &rawphoto_adaptive_window_choice &&
+        choice != &rawphoto_adaptive_guard_choice)
+        return;
+
+    int current = COERCE(*choice, 0, 6);
+    *choice = (current + (delta > 0 ? 1 : 6)) % 7;
+}
+
+static MENU_UPDATE_FUNC(rawphoto_adaptive_setting_update)
+{
+    int locked = rawphoto_adaptive_settings_locked();
+
+    MENU_SET_ENABLED(!locked);
+
+    if (locked)
+        MENU_SET_WARNING(MENU_WARN_INFO,
+            "Turn Post Deflicker OFF to change settings.");
+}
+
+static MENU_UPDATE_FUNC(rawphoto_frames_info)
+{
+    unsigned n = __atomic_load_n(
+        &rawphoto_ui_frames, __ATOMIC_ACQUIRE);
+
+    MENU_SET_VALUE("%d", (int)n);
+}
+
+static MENU_UPDATE_FUNC(rawphoto_status_info)
+{
+    unsigned state = rawphoto_ui_get_state();
+    unsigned frames = __atomic_load_n(
+        &rawphoto_ui_frames, __ATOMIC_ACQUIRE);
+    unsigned published = __atomic_load_n(
+        &rawphoto_ui_published, __ATOMIC_ACQUIRE);
+    unsigned preserved = __atomic_load_n(
+        &rawphoto_ui_preserved, __ATOMIC_ACQUIRE);
+
+    unsigned skipped = __atomic_load_n(
+        &rawphoto_ui_skipped, __ATOMIC_ACQUIRE);
+
+    unsigned to_export =
+        frames >= skipped ? frames-skipped : 0;
+
+    switch (state)
+    {
+        case RP_UI_READY:
+            MENU_SET_VALUE("Ready");
+            break;
+
+        case RP_UI_ARMING:
+            MENU_SET_VALUE("Arming...");
+            break;
+
+        case RP_UI_CAPTURING:
+            if (skipped)
+                MENU_SET_VALUE("Capturing: %d skip",
+                               (int)skipped);
+            else
+                MENU_SET_VALUE("Capturing...");
+            break;
+
+        case RP_UI_EXPORTING:
+            MENU_SET_VALUE("Export: %d/%d",
+                (int)(published+preserved),
+                (int)to_export);
+            break;
+
+        case RP_UI_COMPLETED:
+            if (skipped)
+                MENU_SET_VALUE("%d XMP, %d skipped",
+                    (int)(published+preserved),
+                    (int)skipped);
+            else if (preserved)
+                MENU_SET_VALUE("%d new, %d kept",
+                               (int)published, (int)preserved);
+            else
+                MENU_SET_VALUE("Done: %d XMP", (int)published);
+            break;
+
+        case RP_UI_ABORTED:
+            if (__atomic_load_n(&rawphoto_classic_ui_on,
+                                __ATOMIC_ACQUIRE))
+                MENU_SET_VALUE("Restore pending");
+            else
+                MENU_SET_VALUE("Aborted");
+            break;
+
+        default:
+            MENU_SET_VALUE("Unknown");
+            break;
+    }
+}
+
+struct menu_entry rawphoto_classic_children[] = {
+    {
+        .name = "Mode",
+        .priv = &rawphoto_adaptive_mode,
+        .max = 1,
+        .choices = CHOICES("Classic", "Adaptive"),
+        .icon_type = IT_DICE,
+        .edit_mode = EM_FORCE_PICKBOX,
+        .select = rawphoto_adaptive_mode_select,
+        .update = rawphoto_adaptive_mode_update,
+        .help = "Adaptive: OFF exports the sequence.",
+    },
+    {
+        .name = "Target EV",
+        .priv = &rawphoto_classic_target,
+        .min = -8,
+        .max = -1,
+        .choices = CHOICES(
+            "-8 EV", "-7 EV", "-6 EV", "-5 EV",
+            "-4 EV", "-3 EV", "-2 EV", "-1 EV"),
+        .help = "Fixed target. Applies on next ON.",
+    },
+    {
+        .name = "Smoothing",
+        .priv = &rawphoto_adaptive_window_choice,
+        .min = 0,
+        .max = 6,
+        .choices = CHOICES(
+            "3 frames", "5 frames", "7 frames",
+            "9 frames", "15 frames", "21 frames", "31 frames"),
+        .icon_type = IT_DICE,
+        .edit_mode = EM_FORCE_PICKBOX,
+        .shidden = 1,
+        .select = rawphoto_adaptive_setting_select,
+        .update = rawphoto_adaptive_setting_update,
+        .help = "Local linear smoothing window. Next session.",
+    },
+    {
+        .name = "Scene Guard",
+        .priv = &rawphoto_adaptive_guard_choice,
+        .min = 0,
+        .max = 6,
+        .choices = CHOICES(
+            "OFF", "0.4 EV", "0.5 EV", "0.6 EV",
+            "0.8 EV", "1.0 EV", "1.2 EV"),
+        .icon_type = IT_DICE,
+        .edit_mode = EM_FORCE_PICKBOX,
+        .shidden = 1,
+        .select = rawphoto_adaptive_setting_select,
+        .update = rawphoto_adaptive_setting_update,
+        .help = "Protect scene transitions. Next session.",
+    },
+    {
+        .name = "Frames",
+        .icon_type = IT_ACTION,
+        .select = rawphoto_fixed_setting_select,
+        .update = rawphoto_frames_info,
+        .help = "Accepted frames in the current or last session.",
+    },
+    {
+        .name = "Status",
+        .icon_type = IT_ACTION,
+        .select = rawphoto_fixed_setting_select,
+        .update = rawphoto_status_info,
+        .help = "Capture and XMP export status.",
+    },
+    MENU_EOL,
+};
+
 #endif
 
 static struct menu_entry debug_menus[] = {
-#if defined(CONFIG_5D4_133) && defined(CONFIG_RAWPHOTO01_RESEARCH)
+#ifdef CONFIG_5D4_133
     {
         .name = "Arm writer 22",
         .priv = rawphoto_arm,
         .select = run_in_separate_task,
         .help = "Benchmark up to ten single RAW shots in 60 seconds.",
+    },
+    {
+        .name = "Arm Classic (manual)",
+        .priv = rawphoto_classic_arm,
+        .select = run_in_separate_task,
+        .help = "Diagnostic: up to 10 RAW+JPEG shots in 60s.",
     },
     {
         .name = "Export Canon log",
@@ -3103,7 +4895,7 @@ static void HijackFormatDialogBox_main()
 
 void debug_menu_init()
 {
-#if defined(CONFIG_5D4_133) && defined(CONFIG_RAWPHOTO01_RESEARCH)
+#ifdef CONFIG_5D4_133
     rawphoto_log_sem = create_named_semaphore("rawphoto_log", SEM_CREATE_UNLOCKED);
     if ((uintptr_t)rawphoto_log_sem & 1)
         rawphoto_log_sem = NULL;
