@@ -154,7 +154,7 @@ extern void CancelDateTimer();
 
 #define IS_BOOL(entry) (((entry)->max - (entry)->min == 1 && IS_ML_PTR((entry)->priv)) || (entry->icon_type == IT_BOOL))
 #define IS_ACTION(entry) ((entry)->icon_type == IT_ACTION || (entry)->icon_type == IT_SUBMENU)
-#define SHOULD_USE_EDIT_MODE(entry) (!IS_BOOL(entry) && !IS_ACTION(entry))
+#define SHOULD_USE_EDIT_MODE(entry) (((entry)->edit_mode & EM_FORCE_PICKBOX) && CAN_HAVE_PICKBOX(entry) ? 1 : (!IS_BOOL(entry) && !IS_ACTION(entry)))
 
 #define HAS_SINGLE_ITEM_SUBMENU(entry) ((entry)->children && !(entry)->children[0].next && !(entry)->children[0].prev && !MENU_IS_EOL(entry->children))
 #define IS_SINGLE_ITEM_SUBMENU_ENTRY(entry) (!(entry)->next && !(entry)->prev)
