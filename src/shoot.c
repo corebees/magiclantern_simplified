@@ -5075,6 +5075,14 @@ static MENU_UPDATE_FUNC(s05_ab48_status_update)
 #endif
 /* SHOOT05-AB48-SYMBOLIC-UI-END */
 
+#ifdef CONFIG_5D4_133
+
+extern int rawphoto_classic_target;
+extern int rawphoto_classic_ui_on;
+extern MENU_SELECT_FUNC(rawphoto_classic_toggle_select);
+extern struct menu_entry rawphoto_classic_children[];
+#endif
+
 static struct menu_entry shoot_menus[] = {
 
     /* SHOOT05: guarded Advanced Bracketing menu. */
@@ -5271,7 +5279,24 @@ static struct menu_entry shoot_menus[] = {
     },
     #endif
 
-MENU_PLACEHOLDER("Post Deflicker"),
+#ifdef CONFIG_5D4_133
+
+    {
+        .name = "Post Deflicker",
+        .priv = &rawphoto_classic_ui_on,
+        .max = 1,
+        .choices = CHOICES("OFF", "ON"),
+        .icon_type = IT_BOOL,
+        .select = rawphoto_classic_toggle_select,
+        .works_best_in = DEP_PHOTO_MODE,
+        .help = "Classic: per shot. Adaptive: OFF exports.",
+        .submenu_width = 710,
+        .submenu_height = 260,
+        .children = rawphoto_classic_children,
+    },
+#else
+    MENU_PLACEHOLDER("Post Deflicker"),
+#endif
 
     #ifdef FEATURE_BULB_TIMER
     {
