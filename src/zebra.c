@@ -54,6 +54,10 @@
 
 extern uint32_t ml_refresh_display_needed;
 
+#ifdef CONFIG_5D4
+extern uint32_t log_length(int v);
+#endif
+
 #if defined(FEATURE_RAW_HISTOGRAM) || defined(FEATURE_RAW_ZEBRAS) || defined(FEATURE_RAW_SPOTMETER)
 #define FEATURE_RAW_OVERLAYS
 #endif
@@ -335,6 +339,17 @@ static CONFIG_INT( "waveform.draw", waveform_draw,
 static CONFIG_INT( "waveform.size", waveform_size,  0 );
 static CONFIG_INT( "waveform.bg",   waveform_bg,    COLOR_ALMOST_BLACK ); // solid black
 
+#ifdef CONFIG_5D4
+/*
+ * LIVEGND MASK01-B
+ *
+ * Overlay only.
+ * No LVAE writes, exposure changes or capture hooks.
+ */
+static CONFIG_INT("live.gnd.enabled", live_gnd_enabled, 0);
+static CONFIG_INT("live.gnd.soft", live_gnd_soft, 0);
+#endif
+
 int histogram_or_small_waveform_enabled()
 {
     return 
@@ -385,6 +400,8 @@ uint8_t* get_bvram_mirror() { return bvram_mirror; }
 //~ #define bvram_mirror bmp_vram_idle()
 
 #include "cropmarks.c"
+#include "timer.h"
+#include "arm-mcr.h"
 
 PROP_HANDLER(PROP_LV_OUTPUT_TYPE)
 {
@@ -406,6 +423,12 @@ PROP_HANDLER(PROP_LCD_POSITION)
 /* from powersave.c */
 extern int idle_globaldraw_disable;
 
+#ifdef LV_OVERLAYS_MODE
+#ifndef LV_OVERLAYS_MODE_CLEAN
+#define LV_OVERLAYS_MODE_CLEAN 3
+#endif
+#endif
+
 int get_global_draw() // menu setting, or off if 
 {
 #ifdef FEATURE_GLOBAL_DRAW
@@ -420,7 +443,12 @@ int get_global_draw() // menu setting, or off if
          * EOSM and 5D2 already used this value in the past, and it was also "3"
          * for clean overlays.
          */
-        lv_disp_mode = LV_OVERLAYS_MODE != 3;
+        /*
+         * Platform may override Canon's clean-overlay state.
+         * Existing ports default to 3; 5D4.133 uses 4.
+         */
+        lv_disp_mode =
+            LV_OVERLAYS_MODE != LV_OVERLAYS_MODE_CLEAN;
     #endif
 
     extern int ml_started;
@@ -521,12 +549,26 @@ static void hist_add_pixel(uint32_t pixel, int Y)
 static inline void waveform_add_pixel(int x, int Y)
 {
     if (!waveform) return;
-    uint8_t* w = &WAVEFORM(((x-os.x0) * WAVEFORM_WIDTH) / os.x_ex, (Y * WAVEFORM_HEIGHT) >> 8);
+    int column;
+#ifdef CONFIG_5D4
+    /* GRAPHS09: exact 180/720 bin mapping without per-sample division.
+     * Retain the generic expression for all other geometries.
+     */
+    if (os.x0 == 0 && os.x_ex == 720) column = x >> 2;
+    else
+#endif
+        column = ((x-os.x0) * WAVEFORM_WIDTH) / os.x_ex;
+    uint8_t* w = &WAVEFORM(column, (Y * WAVEFORM_HEIGHT) >> 8);
     if ((*w) < 250) (*w)++;
 }
 #endif
 
 #if defined(FEATURE_HISTOGRAM)
+/* R26D: diagnostics, one update per graph scan. */
+static volatile uint32_t gd5d4_r26d_probe = 0;
+static volatile uint32_t gd5d4_r26d_fast = 0;
+static volatile uint32_t gd5d4_r26d_last_miss = 0;
+
 static void
 hist_build()
 {
@@ -552,6 +594,8 @@ hist_build()
     {
         vectorscope_start();
     }
+    #else
+    int vectorscope_draw = 0;
     #endif
     
     #ifdef FEATURE_RAW_HISTOGRAM
@@ -576,11 +620,155 @@ hist_build()
     
     int mz = nondigic_zoom_overlay_enabled();
     int off = get_y_skip_offset_for_histogram();
+
+#if defined(CONFIG_5D4) && defined(FEATURE_HISTOGRAM) && defined(FEATURE_WAVEFORM)
+    /*
+     * SHOOT05-R26B
+     * Exact-sample fast path for 5D4 YUV Histogram
+     * and small Waveform, 720px active image only.
+     *
+     * All excluded configurations use the original
+     * generic path below.
+     */
+    extern volatile int test147_5d4_gdraw_active;
+
+    /*
+     * Count scans in the intended YUV Histogram
+     * plus small Waveform configuration.
+     */
+    const int r26d_interest =
+        hist_draw && waveform_draw &&
+        hist_type == 0 &&
+        waveform_size <= 1 &&
+        !zebra_draw;
+
+    if (r26d_interest &&
+        gd5d4_r26d_probe < 1000000U)
+        gd5d4_r26d_probe++;
+
+    if (hist_draw && waveform_draw && waveform &&
+        hist_type == 0 &&
+        !histogram.is_raw && !histogram.is_rgb &&
+        !vectorscope_draw && !mz && !zebra_draw &&
+        waveform_size <= 1 && !WAVEFORM_FULLSCREEN &&
+        os.x0 == 0 && os.x_ex == 720 &&
+        os.x_max > 0 && os.x_max <= 720 &&
+        WAVEFORM_WIDTH == 180 &&
+        lv_5d4 && test147_5d4_gdraw_active &&
+        (global_draw & 1) &&
+        DISPLAY_IS_ON && !gui_menu_shown())
+    {
+        if (gd5d4_r26d_fast < 1000000U)
+            gd5d4_r26d_fast++;
+
+        for (y = os.y0 + off; y < os.y_max - off; y += 2)
+        {
+            const int r26b_row_base = BM2LV_R(y) >> 2;
+
+            for (x = os.x0; x < os.x_max; x += 2)
+            {
+                /*
+                 * Exact same YUV address and sampling
+                 * interval as the generic combined path.
+                 */
+                const uint32_t pixel =
+                    buf[r26b_row_base + ((x * 5) >> 3)];
+
+                const int Y = UYVY_GET_AVG_Y(pixel);
+
+                /*
+                 * Same arithmetic as hist_add_pixel
+                 * when histogram.is_rgb is false.
+                 */
+                histogram.total_px++;
+
+                const uint32_t level =
+                    (Y * HIST_WIDTH) >> 8;
+
+                const unsigned count =
+                    ++histogram.hist[
+                        level & (HIST_WIDTH - 1)
+                    ];
+
+                if (level && count > histogram.max)
+                    histogram.max = count;
+
+                /*
+                 * Same 720->180 column mapping,
+                 * luminance mapping and 250 saturation.
+                 *
+                 * Bounds follow from the scope gates
+                 * and UYVY luminance range 0..255.
+                 */
+                if (waveform)
+                {
+                    uint8_t *w = &waveform[
+                        (x >> 2) +
+                        ((Y * WAVEFORM_HEIGHT) >> 8)
+                        * WAVEFORM_WIDTH
+                    ];
+
+                    if (*w < 250)
+                        (*w)++;
+                }
+            }
+        }
+
+        return;
+    }
+
+    if (r26d_interest)
+    {
+        uint32_t miss = 0;
+
+        if (!waveform) miss |= 1U;
+        if (histogram.is_raw ||
+            histogram.is_rgb) miss |= 2U;
+        if (vectorscope_draw) miss |= 4U;
+        if (mz) miss |= 8U;
+        if (WAVEFORM_FULLSCREEN) miss |= 16U;
+
+        if (os.x0 != 0 ||
+            os.x_ex != 720 ||
+            os.x_max <= 0 ||
+            os.x_max > 720 ||
+            WAVEFORM_WIDTH != 180)
+            miss |= 32U;
+
+        if (!lv_5d4) miss |= 64U;
+        if (!test147_5d4_gdraw_active)
+            miss |= 128U;
+        if (!(global_draw & 1))
+            miss |= 256U;
+        if (!DISPLAY_IS_ON) miss |= 512U;
+        if (gui_menu_shown()) miss |= 1024U;
+
+        gd5d4_r26d_last_miss = miss;
+    }
+#endif
     for( y = os.y0 + off; y < os.y_max - off; y += 2 )
     {
+#if defined(CONFIG_5D4) && defined(FEATURE_WAVEFORM)
+        /* GRAPHS10: the active-image mapping has one row base shared by
+         * every sample on this row. Keep the generic geometry fallback.
+         */
+        const int active_waveform_row = waveform_draw &&
+            (WAVEFORM_FULLSCREEN || !hist_draw || hist_type < 2);
+        const int waveform_row_base = active_waveform_row ? (BM2LV_R(y) >> 2) : 0;
+#endif
         for( x = os.x0 ; x < os.x_max ; x += 2 )
         {
-            uint32_t pixel = buf[BM2LV(x,y) >> 2];
+            uint32_t pixel;
+#if defined(CONFIG_5D4) && defined(FEATURE_WAVEFORM)
+            /* WAVEFORM02: row pitch includes padding. Match the accepted
+             * Zebra 720 -> 900 active-image mapping for fullscreen only.
+             * Other graph modes retain the existing coordinate mapping.
+             */
+            if (active_waveform_row)
+                pixel = buf[waveform_row_base + ((x * 5) >> 3)];
+            else
+#endif
+                pixel = buf[BM2LV(x,y) >> 2];
 
             // ignore magic zoom borders
             if (mz && (pixel == MZ_WHITE || pixel == MZ_BLACK || pixel == MZ_GREEN))
@@ -613,6 +801,473 @@ hist_build()
 }
 #endif // FEATURE_HISTOGRAM
 #endif // FEATURE_HISTOGRAM || FEATURE_WAVEFORM || FEATURE_VECTORSCOPE
+
+
+#if defined(CONFIG_5D4) && defined(FEATURE_HISTOGRAM) && defined(FEATURE_WAVEFORM)
+/*
+ * GD-D6-ZEBRA27E-SMALL-WAVEFORM-SPLIT-CADENCE
+ *
+ * Upstream keeps Histogram/Waveform on the low-priority path.
+ *
+ * On 5D4, cache the Waveform analysis result here and let the
+ * READY-driven direct RGBA Zebra renderer composite that cached
+ * graph without forcing Zebra through the full indexed publisher.
+ *
+ * Double buffering prevents the fast renderer from reading the
+ * cache currently being refreshed by the low-priority task.
+ */
+
+/*
+ * SHOOT05-R24C — experimental bounded profiler.
+ * Writer: combined graph producer on low-priority LV.
+ * Reader: ML Debug menu.
+ *
+ * No disk I/O, heap allocation or timer calls in READY.
+ * No change to graph production algorithms.
+ */
+#define GD5D4_R24C_LIMIT 192U
+
+static volatile struct
+{
+    uint32_t samples;
+    uint32_t intervals;
+    uint32_t yuv_sum, yuv_max;
+    uint32_t wf_sum, wf_max;
+    uint32_t hist_sum, hist_max;
+    uint32_t total_sum, total_max;
+    uint32_t interval_sum, interval_max;
+    uint32_t clock_us;
+    uint64_t previous_start;
+} gd5d4_r24c_stats;
+
+static uint32_t
+gd5d4_r24c_delta(uint64_t a,uint64_t b)
+{
+    if (b<a) return 0;
+    uint64_t d=b-a;
+    return (uint32_t)(d>1000000ULL ? 1000000ULL : d);
+}
+
+static void
+gd5d4_r24c_push(
+    uint64_t t0,
+    uint64_t t1,
+    uint64_t t2,
+    uint64_t t3
+)
+{
+    uint32_t n=gd5d4_r24c_stats.samples;
+    if (n>=GD5D4_R24C_LIMIT) return;
+
+    if (n==0)
+    {
+        uint64_t a=get_us_clock();
+        uint64_t b=get_us_clock();
+        gd5d4_r24c_stats.clock_us=
+            gd5d4_r24c_delta(a,b);
+    }
+
+    if (n && t0>=gd5d4_r24c_stats.previous_start)
+    {
+        uint32_t d=gd5d4_r24c_delta(
+            gd5d4_r24c_stats.previous_start,t0
+        );
+        gd5d4_r24c_stats.interval_sum+=d;
+        if (d>gd5d4_r24c_stats.interval_max)
+            gd5d4_r24c_stats.interval_max=d;
+        gd5d4_r24c_stats.intervals++;
+    }
+
+    gd5d4_r24c_stats.previous_start=t0;
+
+    uint32_t y=gd5d4_r24c_delta(t0,t1);
+    uint32_t w=gd5d4_r24c_delta(t1,t2);
+    uint32_t h=gd5d4_r24c_delta(t2,t3);
+    uint32_t total=gd5d4_r24c_delta(t0,t3);
+
+    gd5d4_r24c_stats.yuv_sum+=y;
+    gd5d4_r24c_stats.wf_sum+=w;
+    gd5d4_r24c_stats.hist_sum+=h;
+    gd5d4_r24c_stats.total_sum+=total;
+
+    if (y>gd5d4_r24c_stats.yuv_max)
+        gd5d4_r24c_stats.yuv_max=y;
+    if (w>gd5d4_r24c_stats.wf_max)
+        gd5d4_r24c_stats.wf_max=w;
+    if (h>gd5d4_r24c_stats.hist_max)
+        gd5d4_r24c_stats.hist_max=h;
+    if (total>gd5d4_r24c_stats.total_max)
+        gd5d4_r24c_stats.total_max=total;
+
+    __sync_synchronize();
+    gd5d4_r24c_stats.samples=n+1;
+}
+
+/*
+ * SHOOT05-R21: deferred Waveform cache.
+ * Both tiles remain valid for the entire session.
+ * Only low-priority LiveView may allocate.
+ */
+static uint8_t (*gd5d4_waveform_cache)
+    [WAVEFORM_WIDTH * WAVEFORM_HEIGHT];
+
+static volatile int gd5d4_waveform_cache_index = -1;
+static int gd5d4_waveform_alloc_failed = 0;
+
+static void
+gd5d4_waveform_cache_ensure_allocated(void)
+{
+    if (gd5d4_waveform_cache || gd5d4_waveform_alloc_failed)
+        return;
+
+    uint8_t (*cache)
+        [WAVEFORM_WIDTH * WAVEFORM_HEIGHT] =
+        ml_alloc_persistent_am(
+            2 * sizeof(*gd5d4_waveform_cache),
+            __FILE__,
+            __LINE__
+        );
+
+    if (!cache)
+    {
+        gd5d4_waveform_alloc_failed = 1;
+        return;
+    }
+
+    /*
+     * Index remains -1 until a producer writes
+     * and publishes a complete Waveform tile.
+     */
+    __sync_synchronize();
+    gd5d4_waveform_cache = cache;
+}
+
+
+static const char gd5d4_focus01_marker[] __attribute__((used)) = "FOCUS01-STANDALONE-RGBA";
+
+/* FOCUS01: independent first probe; preserve accepted graph paths. */
+static int gd5d4_focus_scope(void)
+{
+    return focus_peaking && !zebra_draw && !hist_draw && !waveform_draw;
+}
+
+/* GRAPHS04: direct YUV Histogram + compact Waveform, single producer. */
+static int gd5d4_g04_combined_scope(void)
+{
+    return hist_draw && hist_type < 2 && waveform_draw && waveform_size <= 1 &&
+        (!zebra_draw || zebra_colorspace == 0);
+}
+
+/* GRAPHS11: reuse the accepted preemptible graph producer only for
+ * Luma Zebra + compact Waveform without Histogram. Standalone Waveform,
+ * Fullscreen and RGB combinations retain their previous ownership.
+ */
+static int gd5d4_g11_waveform_split_scope(void)
+{
+    return !hist_draw && waveform_draw && waveform_size <= 1 &&
+        zebra_draw && zebra_colorspace == 0;
+}
+
+static void
+gd5d4_waveform_cache_refresh(void)
+{
+    /*
+     * Z27I-A:
+     * Small and Large use exactly the same 180x120 analysis cache.
+     * Only the display geometry changes.
+     */
+    if (!waveform_draw || waveform_size > 1)
+        return;
+
+    /*
+     * The renderer can call this function.
+     * It must never allocate from here.
+     */
+    if (!gd5d4_waveform_cache)
+        return;
+
+    hist_build();
+
+    if (!waveform)
+        return;
+
+    int next =
+        (gd5d4_waveform_cache_index == 0) ? 1 : 0;
+
+    memcpy(
+        gd5d4_waveform_cache[next],
+        waveform,
+        sizeof(gd5d4_waveform_cache[next])
+    );
+
+    __sync_synchronize();
+    gd5d4_waveform_cache_index = next;
+}
+
+
+/*
+ * GD-D6-ZEBRA27G-R2-HISTOGRAM-SPLIT-CADENCE
+ *
+ * Keep expensive YUV histogram analysis on the low-priority task.
+ * Cache only the compact Histogram result for the READY-driven
+ * direct RGBA compositor.
+ *
+ * First hardware candidate:
+ * - YUV Luma
+ * - YUV RGB
+ * - Linear / Log
+ *
+ * RAW Histogram/HistoBar remain legacy.
+ */
+static struct Histogram
+gd5d4_histogram_cache[2];
+
+static volatile int
+gd5d4_histogram_cache_index = -1;
+
+/*
+ * Z27H-A:
+ * when set, Histogram cache publication reuses the Histogram
+ * already produced by the shared Histogram+Waveform hist_build().
+ */
+static int
+gd5d4_histogram_use_current_build = 0;
+
+#define GD5D4_HIST_TILE_W (HIST_WIDTH + 2)
+#define GD5D4_HIST_TILE_H (hist_height + 2)
+
+/*
+ * SHOOT05-R16B — experimental deferred allocation.
+ * Keep the original two-tile layout and sizes.
+ * Never free the allocation in this prototype.
+ */
+static uint32_t
+    (*gd5d4_histogram_rgba_cache)
+    [GD5D4_HIST_TILE_W * GD5D4_HIST_TILE_H];
+
+static int gd5d4_histogram_rgba_alloc_failed = 0;
+
+/* implemented below with the 5D4 RGBA helpers */
+static int
+gd5d4_hist_rgb_color(
+    int y,
+    int sizeR,
+    int sizeG,
+    int sizeB
+);
+
+
+static void
+gd5d4_histogram_cache_refresh(void)
+{
+    if (!hist_draw)
+        return;
+
+    if (
+        waveform_draw &&
+        !gd5d4_histogram_use_current_build
+    )
+        return;
+
+    if (hist_type >= 2)
+        return;
+
+    /*
+     * R16B: only the Histogram producer allocates.
+     * Allocation is persistent and never performed
+     * by the READY compositor.
+     *
+     * Allocator backend is NOT YET HARDWARE-VALIDATED.
+     */
+    if (!gd5d4_histogram_rgba_cache)
+    {
+        if (gd5d4_histogram_rgba_alloc_failed)
+            return;
+
+        uint32_t (*new_cache)
+            [GD5D4_HIST_TILE_W * GD5D4_HIST_TILE_H] =
+            ml_alloc_persistent_am(
+                2 * sizeof(*gd5d4_histogram_rgba_cache),
+                __FILE__,
+                __LINE__
+            );
+
+        if (!new_cache)
+        {
+            gd5d4_histogram_rgba_alloc_failed = 1;
+            return;
+        }
+
+        gd5d4_histogram_rgba_cache = new_cache;
+    }
+
+    if (!gd5d4_histogram_use_current_build)
+        hist_build();
+
+    if (histogram.is_raw)
+        return;
+
+    int next =
+        (gd5d4_histogram_cache_index == 0) ? 1 : 0;
+
+    memcpy(
+        &gd5d4_histogram_cache[next],
+        &histogram,
+        sizeof(struct Histogram)
+    );
+
+    /*
+     * GD-D6-ZEBRA27G-R5-HISTOGRAM-PRERENDER-TILE
+     *
+     * Convert the Histogram to its final RGBA representation here,
+     * on the low-priority producer.
+     *
+     * READY-driven Zebra frames will only copy this small tile.
+     */
+    const struct Histogram *h =
+        &gd5d4_histogram_cache[next];
+
+    uint32_t *tile =
+        gd5d4_histogram_rgba_cache[next];
+
+    memset(
+        tile,
+        0,
+        sizeof(gd5d4_histogram_rgba_cache[next])
+    );
+
+    static uint32_t rgba_lut[256];
+    static int rgba_lut_ready = 0;
+
+    if (!rgba_lut_ready)
+    {
+        for (int i = 0; i < 256; i++)
+            rgba_lut[i] = indexed2rgb(i);
+
+        rgba_lut_ready = 1;
+    }
+
+    uint32_t hmax =
+        h->max ? h->max : 1;
+
+    uint32_t log_max =
+        log_length(hmax);
+
+    if (!log_max)
+        log_max = 1;
+
+    for (int x = 0; x < HIST_WIDTH; x++)
+    {
+        uint32_t size =
+            hist_log
+                ? log_length(h->hist[x]) *
+                    hist_height / log_max
+                : h->hist[x] *
+                    hist_height / hmax;
+
+        uint32_t sizeR =
+            hist_log
+                ? log_length(h->hist_r[x]) *
+                    hist_height / log_max
+                : h->hist_r[x] *
+                    hist_height / hmax;
+
+        uint32_t sizeG =
+            hist_log
+                ? log_length(h->hist_g[x]) *
+                    hist_height / log_max
+                : h->hist_g[x] *
+                    hist_height / hmax;
+
+        uint32_t sizeB =
+            hist_log
+                ? log_length(h->hist_b[x]) *
+                    hist_height / log_max
+                : h->hist_b[x] *
+                    hist_height / hmax;
+
+        for (int row = 0; row < hist_height; row++)
+        {
+            int level =
+                hist_height - row;
+
+            int pal;
+
+            if (h->is_rgb)
+            {
+                pal =
+                    gd5d4_hist_rgb_color(
+                        level,
+                        sizeR,
+                        sizeG,
+                        sizeB
+                    );
+            }
+            else
+            {
+                if (level > (int)size)
+                {
+                    pal = COLOR_BG;
+                }
+                else
+                {
+#ifdef FEATURE_FALSE_COLOR
+                    pal =
+                        falsecolor_fordraw(
+                            ((x << 8) / HIST_WIDTH) &
+                            0xFF
+                        );
+#else
+                    pal = COLOR_WHITE;
+#endif
+                }
+            }
+
+            tile[
+                (row + 1) *
+                    GD5D4_HIST_TILE_W +
+                (x + 1)
+            ] =
+                rgba_lut[pal & 0xFF];
+        }
+    }
+
+    const uint32_t border =
+        rgba_lut[60];
+
+    for (int x = 0; x < GD5D4_HIST_TILE_W; x++)
+    {
+        tile[x] = border;
+
+        tile[
+            (GD5D4_HIST_TILE_H - 1) *
+                GD5D4_HIST_TILE_W +
+            x
+        ] = border;
+    }
+
+    for (int y = 0; y < GD5D4_HIST_TILE_H; y++)
+    {
+        tile[
+            y * GD5D4_HIST_TILE_W
+        ] = border;
+
+        tile[
+            y * GD5D4_HIST_TILE_W +
+            GD5D4_HIST_TILE_W - 1
+        ] = border;
+    }
+
+    /*
+     * Publish only after BOTH data and RGBA tile are complete.
+     * The READY renderer therefore never sees a partially updated
+     * Histogram.
+     */
+    __sync_synchronize();
+    gd5d4_histogram_cache_index = next;
+}
+#endif
+
 
 #ifdef FEATURE_RAW_ZEBRAS
 
@@ -1071,7 +1726,7 @@ void bvram_mirror_init()
     }
 }
 
-#ifdef FEATURE_FOCUS_PEAK
+#if defined(FEATURE_FOCUS_PEAK) || defined(CONFIG_5D4)
 static int get_focus_color(int thr, int d)
 {
     return
@@ -1161,6 +1816,72 @@ static void zebra_update_lut()
 static int zebra_digic_dirty = 0;
 #endif
 
+
+#ifdef CONFIG_5D4
+/*
+ * GD-D6-ZEBRA26V-LUMA-THRESHOLD-UNIFY
+ *
+ * Canon EOS 5D Mark IV FW 1.3.3.
+ *
+ * Hardware calibration uses Canon LiveView YUV video-range
+ * luma coding (16..235).
+ *
+ * Centralize the conversion so all 5D4 Zebra paths use the
+ * same threshold calculation.
+ */
+static inline int
+gd5d4_zebra_luma_hi_from_percent(int level)
+{
+    /*
+     * GD-D6-ZEBRA26X-HIGHLIGHT-CURVE
+     *
+     * Hardware calibration on Canon EOS 5D Mark IV FW 1.3.3:
+     *
+     * Zebra 100% is hardware-calibrated against Canon's
+     * highlight-warning boundary in image review.
+     *
+     * Map the complete overexposure scale continuously from
+     * Y=16 to the hardware-calibrated clipping reference; Z31W uses Y>=246 at 100%.
+     *
+     * Current renderer comparison is:
+     *
+     *     Y > threshold
+     *
+     * Z31W special-cases 100% to return 245, therefore Y>=246.
+     */
+    if (level > 100)
+        return 255;
+
+    /*
+     * GD-D6-ZEBRA31W-Y246-CAL
+     *
+     * Z31V hardware comparison showed the 100% Zebra starting
+     * very slightly before Canon's highlight-warning boundary.
+     *
+     * Renderer comparison:
+     *
+     *     Y > threshold
+     *
+     * Return 245 at 100%, therefore Zebra starts at Y >= 246.
+     * The existing 1..99% curve remains unchanged.
+     */
+    if (level == 100)
+        return 245;
+
+    return
+        16 + ((level * 229) / 100) - 1;
+}
+
+static inline int
+gd5d4_zebra_luma_lo_from_percent(int level)
+{
+    return
+        (level > 0)
+            ? (16 + ((level * 219) / 100))
+            : 0;
+}
+#endif
+
 static void draw_zebras( int Z )
 {
     uint8_t * const bvram = bmp_vram_real();
@@ -1175,8 +1896,32 @@ static void draw_zebras( int Z )
             return;
         }
         #endif
-        int zlh = zebra_level_hi * 255 / 100 - 1;
-        int zll = zebra_level_lo * 255 / 100;
+        /*
+         * GD-D6-ZEBRA24A-LUMA-RANGE-CAL
+         *
+         * Calibrate luma thresholds for Canon YUV studio/video range
+         * instead of assuming full 0..255 swing.
+         *
+         * This should improve correspondence between ML zebras in
+         * LiveView and Canon highlight warning in image review.
+         */
+#ifdef CONFIG_5D4
+        int zlh =
+            gd5d4_zebra_luma_hi_from_percent(
+                zebra_level_hi
+            );
+
+        int zll =
+            gd5d4_zebra_luma_lo_from_percent(
+                zebra_level_lo
+            );
+#else
+        int zlh =
+            zebra_level_hi * 255 / 100 - 1;
+
+        int zll =
+            zebra_level_lo * 255 / 100;
+#endif
 
         #ifdef FEATURE_ZEBRA_FAST
         int only_over  = (zebra_level_hi <= 100 && zebra_level_lo ==   0);
@@ -1410,33 +2155,7 @@ static void draw_zebras( int Z )
 }
 #endif
 
-#ifdef FEATURE_FOCUS_PEAK
-
-/* superseded by the peak_d2xy algorithm (2012-09-01)
-static inline int peak_d1xy(uint8_t* p8)
-{
-    int p_cc = (int)(*p8);
-    int p_rc = (int)(*(p8 + 2));
-    int p_cd = (int)(*(p8 + vram_lv.pitch));
-    
-    int e_dx = ABS(p_rc - p_cc);
-    int e_dy = ABS(p_cd - p_cc);
-    
-    int e = MAX(e_dx, e_dy);
-    return peak_scaling[MIN(e, 255)];
-}*/
-
-static inline int peak_d2xy_sharpen(uint8_t* p8)
-{
-    int orig = (int)(*p8);
-    int diff = orig * 4 - (int)(*(p8 + 2));
-    diff -= (int)(*(p8 - 2));
-    diff -= (int)(*(p8 + vram_lv.pitch));
-    diff -= (int)(*(p8 - vram_lv.pitch));
-    int v = orig + (diff << 2);
-    return COERCE(v, 0, 255);
-}
-
+#if defined(FEATURE_FOCUS_PEAK) || defined(CONFIG_5D4)
 static inline int FAST calc_peak(const uint8_t* p8, const int pitch)
 {
     // approximate second derivative with a Laplacian kernel:
@@ -1464,6 +2183,36 @@ static inline int FAST calc_peak(const uint8_t* p8, const int pitch)
     }
     return e;
 }
+#endif
+
+#ifdef FEATURE_FOCUS_PEAK
+
+/* superseded by the peak_d2xy algorithm (2012-09-01)
+static inline int peak_d1xy(uint8_t* p8)
+{
+    int p_cc = (int)(*p8);
+    int p_rc = (int)(*(p8 + 2));
+    int p_cd = (int)(*(p8 + vram_lv.pitch));
+    
+    int e_dx = ABS(p_rc - p_cc);
+    int e_dy = ABS(p_cd - p_cc);
+    
+    int e = MAX(e_dx, e_dy);
+    return peak_scaling[MIN(e, 255)];
+}*/
+
+static inline int peak_d2xy_sharpen(uint8_t* p8)
+{
+    int orig = (int)(*p8);
+    int diff = orig * 4 - (int)(*(p8 + 2));
+    diff -= (int)(*(p8 - 2));
+    diff -= (int)(*(p8 + vram_lv.pitch));
+    diff -= (int)(*(p8 - vram_lv.pitch));
+    int v = orig + (diff << 2);
+    return COERCE(v, 0, 255);
+}
+
+
 
 static inline int FAST peak_d2xy(const uint8_t* p8)
 {
@@ -1925,6 +2674,10 @@ clrscr_mirror( void )
 #ifdef FEATURE_ZEBRA
 static MENU_UPDATE_FUNC(zebra_draw_display)
 {
+#ifdef CONFIG_5D4
+    if (zebra_draw && zebra_colorspace == 1 && (hist_draw || waveform_draw))
+        MENU_SET_WARNING(MENU_WARN_ADVICE, "RGB currently requires Histogram and Waveform OFF.");
+#endif
     unsigned z = MENU_CURRENT_VALUE;
     
     int over_disabled = (zebra_level_hi > 100);
@@ -1989,11 +2742,60 @@ static MENU_UPDATE_FUNC(zebra_level_display)
     }
     else
     {
+#ifdef CONFIG_5D4
+        /*
+         * GD-D6-ZEBRA26Y-SUBMENU-CALIBRATED-Y
+         *
+         * Display the same Y boundary actually used by the
+         * hardware-calibrated 5D4 Zebra renderer.
+         *
+         * Overexposure uses Y > zlh, so display zlh + 1:
+         * the first luma code that receives Zebra.
+         *
+         * Underexposure uses Y < zll, so display zll:
+         * the configured lower boundary.
+         */
+        int y_level;
+
+        if (entry->priv == &zebra_level_hi)
+        {
+            y_level =
+                gd5d4_zebra_luma_hi_from_percent(level) + 1;
+        }
+        else if (entry->priv == &zebra_level_lo)
+        {
+            y_level =
+                gd5d4_zebra_luma_lo_from_percent(level);
+        }
+        else
+        {
+            y_level =
+                (level * 255 + 50) / 100;
+        }
+
+        /*
+         * GD-D6-ZEBRA26Y-R3-MENU-VARARG-PAD
+         *
+         * Keep the historical dummy argument between formatted
+         * integer values.
+         *
+         * On 5D4.133, ML snprintf() forwards a va_list to Canon
+         * vsnprintf(). Hardware + disassembly showed that without
+         * this padding the second %d reads the following stack slot
+         * instead of y_level (observed 0x20C460 = menu info.25).
+         */
         MENU_SET_VALUE(
             "%d%% (%d)",
-            level, 0, 
+            level, 0,
+            y_level
+        );
+#else
+        MENU_SET_VALUE(
+            "%d%% (%d)",
+            level,
             (level * 255 + 50) / 100
         );
+#endif
     }
     
     zebra_param_not_used_for_raw(entry, info);
@@ -2001,10 +2803,14 @@ static MENU_UPDATE_FUNC(zebra_level_display)
 #endif
 
 
-#ifdef FEATURE_FOCUS_PEAK
+#if defined(FEATURE_FOCUS_PEAK) || defined(CONFIG_5D4)
 static MENU_UPDATE_FUNC(focus_peaking_display)
 {
     unsigned f = MENU_CURRENT_VALUE;
+#ifdef CONFIG_5D4
+    if (f && !gd5d4_focus_scope())
+        MENU_SET_WARNING(MENU_WARN_ADVICE, "Focus Peak requires Zebra, Histogram and Waveform OFF.");
+#endif
     if (f)
         MENU_SET_VALUE(
             "ON,%d.%d,%s%s",
@@ -2017,7 +2823,11 @@ static MENU_UPDATE_FUNC(focus_peaking_display)
             focus_peaking_color == 5 ? "Y" :
             focus_peaking_color == 6 ? "global" :
             focus_peaking_color == 7 ? "local" : "err",
+            #ifdef CONFIG_5D4
+            ""
+#else
             focus_peaking_grayscale ? ",Gray" : ""
+#endif
         );
 }
 
@@ -2042,8 +2852,50 @@ static MENU_UPDATE_FUNC(waveform_print)
 #endif
 
 #ifdef FEATURE_GLOBAL_DRAW
+#ifdef CONFIG_5D4
+/*
+ * GD-D6-ZEBRA26B-WHEEL1TO1
+ *
+ * Zebra percentage thresholds are precision controls.
+ * One logical wheel click must always mean exactly one percentage
+ * point, independent of generic menu fast-toggle timing.
+ */
+static MENU_SELECT_FUNC(gd5d4_zebra_level_select)
+{
+    int step = (delta > 0) ? 1 : -1;
+
+    if (priv == &zebra_level_lo)
+    {
+        menu_numeric_toggle(
+            (int *)priv,
+            step,
+            0,
+            20
+        );
+    }
+    else if (priv == &zebra_level_hi)
+    {
+        menu_numeric_toggle(
+            (int *)priv,
+            step,
+            70,
+            101
+        );
+    }
+}
+#endif
+
+
 static MENU_UPDATE_FUNC(global_draw_display)
 {
+#ifdef CONFIG_5D4
+    extern volatile int lv_5d4;
+    const int menu_lv = lv_5d4;
+    MENU_SET_ENABLED(global_draw != 0);
+#else
+    const int menu_lv = lv;
+#endif
+
     if (disp_profiles_0)
     {
         MENU_SET_RINFO("DISP %d", get_disp_mode());
@@ -2054,13 +2906,35 @@ static MENU_UPDATE_FUNC(global_draw_display)
     if (hdmi_code >= 5 && video_mode_resolution>0) // unusual VRAM parameters
         MENU_SET_WARNING(MENU_WARN_NOT_WORKING, "Not compatible with HDMI 50p/60p.");
     #endif
-    if (lv && lv_disp_mode && ZEBRAS_IN_LIVEVIEW)
-        MENU_SET_WARNING(MENU_WARN_NOT_WORKING, "Press " INFO_BTN_NAME " (outside ML menu) to turn Canon displays off.");
-    if (global_draw && lv && !ZEBRAS_IN_LIVEVIEW)
+    if (menu_lv && lv_disp_mode && ZEBRAS_IN_LIVEVIEW)
+    {
+#ifdef CONFIG_5D4
+        /*
+         * GD-D6-ZEBRA26J-CANON-OVERLAY-GATING
+         *
+         * Hardware testing showed repeated layer1 XIMR updates
+         * interfere with Canon Electronic Level refresh.
+         * Keep the entry selectable, but explain the clean-LV
+         * requirement.
+         */
+        MENU_SET_WARNING(
+            MENU_WARN_ADVICE,
+            "Press " INFO_BTN_NAME
+            " (outside ML menu) to hide Canon overlays."
+        );
+#else
+        MENU_SET_WARNING(
+            MENU_WARN_NOT_WORKING,
+            "Press " INFO_BTN_NAME
+            " (outside ML menu) to turn Canon displays off."
+        );
+#endif
+    }
+    if (global_draw && menu_lv && !ZEBRAS_IN_LIVEVIEW)
     {
         MENU_SET_ENABLED(0);
     }
-    if (global_draw && !lv && !ZEBRAS_IN_QUICKREVIEW)
+    if (global_draw && !menu_lv && !ZEBRAS_IN_QUICKREVIEW)
     {
         MENU_SET_ENABLED(0);
     }
@@ -2677,6 +3551,155 @@ int handle_transparent_overlay(struct event * event)
 
 static CONFIG_INT("electronic.level", electronic_level, 0);
 
+#ifdef CONFIG_5D4
+
+extern volatile int lv_5d4;
+
+static int
+gd5d4_live_gnd_other_overlay_active(void)
+{
+    int active = focus_peaking ? 1 : 0;
+
+#ifdef FEATURE_ZEBRA
+    active |= zebra_draw ? 1 : 0;
+#endif
+
+#ifdef FEATURE_HISTOGRAM
+    active |= hist_draw ? 1 : 0;
+#endif
+
+#ifdef FEATURE_WAVEFORM
+    active |= waveform_draw ? 1 : 0;
+#endif
+
+    return active;
+}
+
+
+/*
+ * MASK01-B deliberately starts standalone.
+ *
+ * Later candidates may allow composition with Zebra/Graphs,
+ * but the first hardware test isolates lifecycle and layer1
+ * ownership from every existing overlay renderer.
+ */
+static int
+gd5d4_live_gnd_scope(void)
+{
+    return
+        live_gnd_enabled &&
+        !gd5d4_live_gnd_other_overlay_active();
+}
+
+
+static int
+gd5d4_live_gnd_available(void)
+{
+    return
+        lv_5d4 &&
+        (global_draw & 1) &&
+        !gd5d4_live_gnd_other_overlay_active();
+}
+
+
+static MENU_UPDATE_FUNC(live_gnd_display)
+{
+    if (!lv_5d4)
+    {
+        MENU_SET_WARNING(
+            MENU_WARN_NOT_WORKING,
+            "Live View only"
+        );
+    }
+    else if (!(global_draw & 1))
+    {
+        MENU_SET_WARNING(
+            MENU_WARN_NOT_WORKING,
+            "Global Draw required"
+        );
+    }
+    else if (gd5d4_live_gnd_other_overlay_active())
+    {
+        MENU_SET_WARNING(
+            MENU_WARN_NOT_WORKING,
+            "Disable other overlays"
+        );
+    }
+}
+
+
+static MENU_SELECT_FUNC(live_gnd_toggle)
+{
+    /*
+     * Always allow OFF, even if LiveView or Global Draw disappeared
+     * after Live GND had already been enabled.
+     */
+    if (
+        !live_gnd_enabled &&
+        !gd5d4_live_gnd_available()
+    )
+        return;
+
+    menu_numeric_toggle(
+        priv,
+        delta,
+        0,
+        1
+    );
+}
+
+
+static MENU_SELECT_FUNC(live_gnd_transition_toggle)
+{
+    if (!gd5d4_live_gnd_available())
+        return;
+
+    menu_numeric_toggle(
+        priv,
+        delta,
+        0,
+        1
+    );
+}
+
+
+static struct menu_entry live_gnd_menus[] =
+{
+    {
+        .name = "Live GND",
+        .priv = &live_gnd_enabled,
+        .select = live_gnd_toggle,
+        .update = live_gnd_display,
+        .max = 1,
+        .icon_type = IT_BOOL,
+        .help =
+            "Graduated ND composition guide in LiveView.",
+        .help2 =
+            "MASK01: overlay only; exposure and capture are unchanged.",
+        .submenu_width = 650,
+        .children = (struct menu_entry[])
+        {
+            {
+                .name = "Transition",
+                .priv = &live_gnd_soft,
+                .select = live_gnd_transition_toggle,
+                .max = 1,
+                .choices = CHOICES(
+                    "Hard",
+                    "Soft"
+                ),
+                .icon_type = IT_DICE,
+                .help =
+                    "Choose a narrow or wide GND transition.",
+            },
+            MENU_EOL
+        },
+    },
+};
+
+#endif
+
+
 struct menu_entry zebra_menus[] = {
     #ifdef FEATURE_GLOBAL_DRAW
     {
@@ -2702,7 +3725,24 @@ struct menu_entry zebra_menus[] = {
         .update     = zebra_draw_display,
         .max = 1,
         .help = "Zebra stripes: show overexposed or underexposed areas.",
+#ifdef CONFIG_5D4
+        /*
+         * GD-D6-ZEBRA25E-5D4-DEPENDENCY
+         *
+         * The 5D4 dedicated XIMR layer1 Zebra backend is valid in
+         * LiveView with Canon overlays still active.
+         *
+         * Legacy DEP_GLOBAL_DRAW relies on get_global_draw(), whose
+         * lv_disp_mode rule describes the old indexed-overlay path
+         * and therefore falsely marks Zebra unavailable on 5D4.
+         *
+         * Keep exposure-simulation dependency. Runtime publication
+         * still independently requires Global Draw LiveView enabled.
+         */
+        .depends_on = DEP_EXPSIM,
+#else
         .depends_on = DEP_GLOBAL_DRAW | DEP_EXPSIM,
+#endif
         .children =  (struct menu_entry[]) {
             {
                 .name = "Color Space",
@@ -2719,7 +3759,10 @@ struct menu_entry zebra_menus[] = {
             },
             {
                 .name = "Underexposure",
-                .priv = &zebra_level_lo, 
+                .priv = &zebra_level_lo,
+#ifdef CONFIG_5D4
+                .select = gd5d4_zebra_level_select,
+#endif
                 .min = 0,
                 .max = 20,
                 .icon_type = IT_PERCENT_OFF,
@@ -2727,8 +3770,11 @@ struct menu_entry zebra_menus[] = {
                 .help = "Underexposure threshold.",
             },
             {
-                .name = "Overexposure", 
+                .name = "Overexposure",
                 .priv = &zebra_level_hi,
+#ifdef CONFIG_5D4
+                .select = gd5d4_zebra_level_select,
+#endif
                 .min = 70,
                 .max = 101,
                 .icon_type = IT_PERCENT_OFF,
@@ -2773,7 +3819,7 @@ struct menu_entry zebra_menus[] = {
         #endif
     #endif
 
-    #ifdef FEATURE_FOCUS_PEAK
+    #if defined(FEATURE_FOCUS_PEAK) || defined(CONFIG_5D4)
     {
         .name = "Focus Peak",
         .priv           = &focus_peaking,
@@ -2781,7 +3827,11 @@ struct menu_entry zebra_menus[] = {
         .max = 1,
         .help = "Show which parts of the image are in focus.",
         .submenu_width = 650,
+#ifdef CONFIG_5D4
+        .works_best_in = DEP_LIVEVIEW,
+#else
         .depends_on = DEP_GLOBAL_DRAW,
+#endif
         .children =  (struct menu_entry[]) {
             {
                 .name = "Filter bias", 
@@ -2831,12 +3881,14 @@ struct menu_entry zebra_menus[] = {
                 .help = "Focus peaking color (fixed or color coding).",
                 .icon_type = IT_DICE,
             },
+#ifndef CONFIG_5D4
             {
                 .name = "Grayscale image", 
                 .priv = &focus_peaking_grayscale,
                 .max = 1,
                 .help = "Display LiveView image in grayscale.",
             },
+#endif
             MENU_EOL
         },
     },
@@ -3017,7 +4069,9 @@ struct menu_entry zebra_menus[] = {
             {
                 .name = "Histogram type",
                 .priv = &hist_type,
+                #ifdef FEATURE_RAW_HISTOGRAM
                 .update = raw_histo_update,
+                #endif
                 #ifdef FEATURE_RAW_HISTOGRAM
                 .max = 3,
                 #else
@@ -3099,7 +4153,17 @@ struct menu_entry zebra_menus[] = {
     #endif
 };
 
+#ifdef CONFIG_5D4
+static MENU_SELECT_FUNC(gd5d4_g12c_arm);
+static MENU_SELECT_FUNC(gd5d4_g12c_save);
+#endif
 static struct menu_entry livev_dbg_menus[] = {
+#if 0 /* FOCUS01: manual timing controls disabled; records preserved in GRAPHS workcards. */
+    { .name = "Overlay timing: arm", .select = gd5d4_g12c_arm,
+      .help = "Record overlay phases in RAM." },
+    { .name = "Overlay timing: save", .select = gd5d4_g12c_save,
+      .help = "Save overlay timing log." },
+#endif
     #ifdef FEATURE_SHOW_OVERLAY_FPS
     {
         .name = "Show Overlay FPS",
@@ -3704,6 +4768,85 @@ BMP_LOCK(
 }
 #endif
 
+#if defined(CONFIG_5D4) && defined(FEATURE_HISTOGRAM) && defined(FEATURE_WAVEFORM)
+/*
+ * GD-D6-ZEBRA27H-A-COMBINED-GRAPH-CACHE
+ *
+ * Histogram and Waveform already originate from the same
+ * hist_build() image scan upstream.
+ *
+ * Do that expensive scan exactly once, then snapshot BOTH graph
+ * products for the READY-driven compositor.
+ */
+static void
+gd5d4_combined_graph_cache_refresh(void)
+{
+    if (!hist_draw)
+        return;
+
+    if (!waveform_draw || waveform_size > 1)
+        return;
+
+    if (hist_type >= 2)
+        return;
+
+    /*
+     * One YUV scan generates both Histogram and Waveform.
+     */
+    int r24c_measure =
+        gd5d4_r24c_stats.samples < GD5D4_R24C_LIMIT;
+
+    uint64_t r24c_t0 =
+        r24c_measure ? get_us_clock() : 0;
+
+    hist_build();
+
+    uint64_t r24c_t1 =
+        r24c_measure ? get_us_clock() : 0;
+
+    /*
+     * Publish Waveform cache.
+     */
+    if (waveform && gd5d4_waveform_cache)
+    {
+        int wf_next =
+            (gd5d4_waveform_cache_index == 0) ? 1 : 0;
+
+        memcpy(
+            gd5d4_waveform_cache[wf_next],
+            waveform,
+            sizeof(gd5d4_waveform_cache[wf_next])
+        );
+
+        __sync_synchronize();
+        gd5d4_waveform_cache_index =
+            wf_next;
+    }
+
+    /*
+     * Reuse the Histogram generated by the SAME hist_build().
+     * No second YUV scan.
+     */
+    uint64_t r24c_t2 =
+        r24c_measure ? get_us_clock() : 0;
+
+    gd5d4_histogram_use_current_build = 1;
+
+    gd5d4_histogram_cache_refresh();
+
+    gd5d4_histogram_use_current_build = 0;
+
+    if (r24c_measure)
+    {
+        uint64_t r24c_t3=get_us_clock();
+        gd5d4_r24c_push(
+            r24c_t0,r24c_t1,r24c_t2,r24c_t3
+        );
+    }
+}
+#endif
+
+
 int should_draw_bottom_graphs()
 {
     if (!lv) return 0;
@@ -3715,6 +4858,55 @@ int should_draw_bottom_graphs()
 
 void draw_histogram_and_waveform(int allow_play)
 {
+#ifdef CONFIG_5D4
+    /* WAVEFORM03: a single analyzer owns Waveform without Histogram,
+     * including the short INFO interval with the backend disabled. */
+    if (lv_5d4 && ((waveform_draw && !hist_draw) || gd5d4_g04_combined_scope())) return;
+
+    /*
+     * GD-D6-ZEBRA27D-WAVEFORM-LIFECYCLE-GUARD
+     *
+     * When the dedicated 5D4 layer1 backend is active, it already
+     * renders Histogram and Small Waveform.
+     *
+     * Suppress only this duplicate generic graph draw.
+     * Do NOT skip livev_lopriority_task itself (Z27C regression).
+     *
+     * Large and Fullscreen Waveform intentionally remain on the
+     * legacy path for this first lifecycle-safe probe.
+     */
+    extern volatile int lv_5d4;
+    extern volatile int test147_5d4_gdraw_active;
+
+    if (
+        lv_5d4 &&
+        test147_5d4_gdraw_active &&
+        (hist_draw || waveform_draw)
+    )
+    {
+#if defined(FEATURE_ZEBRA) && defined(FEATURE_WAVEFORM)
+        /*
+         * Z27E:
+         * with Zebra + Small Waveform, this low-priority call
+         * refreshes only the graph cache.
+         *
+         * XIMR publication remains owned by the dedicated 5D4
+         * READY-driven path.
+         */
+        if (
+            zebra_draw &&
+            zebra_colorspace == 0 &&
+            !hist_draw &&
+            waveform_draw &&
+            waveform_size <= 1
+        )
+        {
+            /* WAVEFORM03: refresh is now serialized with RGBA render. */
+        }
+#endif
+        return;
+    }
+#endif
 
     if (menu_active_and_not_hidden()) return;
     if (!get_global_draw()) return;
@@ -3919,7 +5111,28 @@ BMP_LOCK (
  *       with (PlayMain, ShootOlcApp, PlayMovieGuideApp?)
  */
     extern struct dialog* LiveViewApp_dialog;
-    if(LiveViewApp_dialog)
+
+#ifdef CONFIG_5D4
+    /*
+     * 5D4 uses different Canon OSD/dialog states while cycling
+     * shooting displays with INFO.
+     *
+     * The generic D678 fallback clrscr() must not clear Canon's
+     * active RGBA surface outside LiveView.
+     */
+    if (lv)
+    {
+        if (LiveViewApp_dialog)
+        {
+            dialog_redraw(LiveViewApp_dialog);
+        }
+        else
+        {
+            clrscr();
+        }
+    }
+#else
+    if (LiveViewApp_dialog)
     {
         dialog_redraw(LiveViewApp_dialog); // try to redraw (this has semaphores for winsys)
     }
@@ -3927,6 +5140,8 @@ BMP_LOCK (
     {
         clrscr(); // out of luck, fallback
     }
+#endif
+
 #else
 
     //~ if (disable_redraw) 
@@ -4243,15 +5458,8134 @@ livev_hipriority_task( void* unused )
     }
 }
 
+/*
+ * SHOOT05-R25B:
+ * Verify the selected producer sleep interval.
+ */
+#if defined(CONFIG_5D4) && defined(FEATURE_HISTOGRAM) && defined(FEATURE_WAVEFORM)
+static volatile uint32_t gd5d4_r25b_sleep33 = 0;
+static volatile uint32_t gd5d4_r25b_sleep200 = 0;
+
+/* R25D: gate snapshot, recorded outside ML menu. */
+static volatile uint32_t gd5d4_r25d_gate_mask = 0;
+static volatile uint32_t gd5d4_r25d_gate_seen = 0;
+
+
+#endif
+
 static void loprio_sleep()
 {
+#if defined(CONFIG_5D4) && defined(FEATURE_HISTOGRAM) && defined(FEATURE_WAVEFORM)
+    /* GRAPHS05: faster combined graph producer, independent of Zebra.
+     * No change to sampling precision, cache geometry or other scopes.
+     * 33ms is a sleep interval, not a guaranteed frame/update rate.
+     */
+    /*
+     * R25B: The dedicated 5D4 backend may be active
+     * while legacy get_global_draw() is false.
+     *
+     * Only enable this alternative for the combined
+     * Histogram + Waveform producer.
+     */
+    extern volatile int test147_5d4_gdraw_active;
+
+    /*
+     * R25D:
+     * Legacy LV and dedicated 5D4 LV are distinct.
+     * Preserve the original legacy gate exactly.
+     */
+    const int r25d_legacy_fast =
+        (gd5d4_g04_combined_scope() ||
+         gd5d4_g11_waveform_split_scope()) &&
+        lv &&
+        DISPLAY_IS_ON &&
+        !gui_menu_shown() &&
+        get_global_draw();
+
+    /*
+     * Dedicated combined graph producer.
+     * Do not require legacy lv here.
+     */
+    const int r25d_combined_fast =
+        gd5d4_g04_combined_scope() &&
+        lv_5d4 &&
+        test147_5d4_gdraw_active &&
+        (global_draw & 1) &&
+        DISPLAY_IS_ON &&
+        !gui_menu_shown();
+
+    /*
+     * Capture the actual gate conditions during
+     * combined mode, before the menu is opened.
+     *
+     * 1  = legacy lv
+     * 2  = lv_5d4
+     * 4  = DISPLAY_IS_ON
+     * 8  = test147 active
+     * 16 = global_draw bit 0
+     * 32 = get_global_draw()
+     */
+    if (gd5d4_g04_combined_scope() && !gui_menu_shown())
+    {
+        uint32_t m = 0;
+
+        if (lv) m |= 1;
+        if (lv_5d4) m |= 2;
+        if (DISPLAY_IS_ON) m |= 4;
+        if (test147_5d4_gdraw_active) m |= 8;
+        if (global_draw & 1) m |= 16;
+        if (get_global_draw()) m |= 32;
+
+        gd5d4_r25d_gate_mask = m;
+
+        if (gd5d4_r25d_gate_seen < 1000000U)
+            gd5d4_r25d_gate_seen++;
+    }
+
+    const int r25b_fast_sleep =
+        r25d_legacy_fast || r25d_combined_fast;
+
+    if (r25b_fast_sleep)
+    {
+        if (gd5d4_r25b_sleep33 < 1000000U)
+            gd5d4_r25b_sleep33++;
+    }
+    else
+    {
+        if (gd5d4_r25b_sleep200 < 1000000U)
+            gd5d4_r25b_sleep200++;
+    }
+
+    msleep(r25b_fast_sleep ? 33 : 200);
+#else
     msleep(200);
+#endif
     while (is_mvr_buffer_almost_full()) msleep(100);
 }
 
 #if defined(LV_OVERLAYS_MODE) && defined(CONFIG_COMPOSITOR_DEDICATED_LAYER)
 uint32_t last_lv_overlays_mode = 0;
 #endif
+
+#if defined(CONFIG_5D4) && defined(FEATURE_HISTOGRAM)
+
+/*
+ * GD-D6-HIST3A
+ *
+ * Timing probe only.
+ * Arm a completely transparent dedicated layer1 only after
+ * ordinary Canon LiveView has remained stable for 1.5 seconds.
+ *
+ * No Histogram drawing and no indexed framebuffer publication.
+ */
+extern volatile int lv_5d4;
+extern volatile int test147_5d4_gdraw_active;
+
+extern int test149_5d4_gdraw_begin_rgba(
+    uint32_t **buffer,
+    uint32_t *pitch,
+    uint32_t *ox,
+    uint32_t *oy
+);
+extern int test162_5d4_gdraw_begin_rgba_noclear(
+    uint32_t **buffer,
+    uint32_t *pitch,
+    uint32_t *ox,
+    uint32_t *oy
+);
+
+extern int test31d_5d4_gdraw_begin_visible_rgba(
+    uint32_t **buffer,
+    uint32_t *pitch,
+    uint32_t *ox,
+    uint32_t *oy
+);
+
+extern int test31e_5d4_gdraw_execute_visible(void);
+extern int test149_5d4_gdraw_present_rgba(void);
+extern void test147_5d4_gdraw_disable(void);
+extern int test26e_5d4_gdraw_reassert_visible(void);
+extern int test26e_5d4_gdraw_clear_both_keepalive(void);
+
+extern int
+testfad04a_5d4_gdraw_scale_visible_alpha(
+    unsigned int num,
+    unsigned int den
+);
+
+/*
+ * GD-D6-HIST3D
+ *
+ * Build the real ML YUV histogram into the normal indexed
+ * framebuffer, then publish that completed 720x480 surface
+ * exclusively through the dedicated 5D4 XIMR layer1.
+ */
+/*
+ * GD-D6-HIST3G
+ *
+ * Set synchronously by the physical LiveView DELETE handler,
+ * before menu_task has actually changed menu_shown.
+ *
+ * Prevent Global Draw from publishing another layer1 frame
+ * during the asynchronous ML-menu ownership transition.
+ */
+
+volatile int gd5d4_layer1_menu_entry_pending = 0;
+
+/*
+ * GHOST09A-ENTRY-COMMIT-EXIT-FRAME-FADE
+ *
+ * ENTRY and EXIT are two independent single-flight
+ * transactions.
+ *
+ * exit_pending remains set from physical ML root DELETE until
+ * four successful post-menu Zebra publications have completed:
+ *
+ *      25% -> 50% -> 75% -> 100%
+ *
+ * Only after the successful 100% frame may DELETE start another
+ * LV -> ML transaction.
+ */
+volatile int gd5d4_z31y_exit_pending = 0;
+
+static volatile unsigned int
+gd5d4_z31y_exit_fade_step = 0;
+
+/*
+ * GHOST10A:
+ * logical z19_reset is not a physical RGBA clear.
+ *
+ * Zebra normally updates the currently visible surface in-place.
+ * Therefore both dedicated buffers must be physically transparent
+ * before the first 25% frame after ML.
+ */
+static volatile int
+gd5d4_z31y_exit_buffers_cleared = 0;
+
+
+/*
+ * GHOST10C-EXIT-LIFECYCLE-TRACE
+ *
+ * RAM-only ML -> LV lifecycle timeline.
+ *
+ * No file I/O is performed while the transition is running.
+ * FIO is permitted only:
+ *
+ *   - after EXIT has completed and ordinary safe LV is back;
+ *   - when DELETE is still blocked >= 300 ms after EXIT_ARM.
+ */
+/* GHOST10E: RAM-only timestamps; dumped through the existing safe FIO path.
+ * phase[0] first step-1 render request, [1] lock acquired,
+ * [2..3] clear begin/end, [4] first cleared step-1 execute success,
+ * [5..10] alpha 50/75/100 begin/end (after each existing sleep).
+ * First lock sample may belong to a failed render; attempts counts retries.
+ */
+/* GHOST10G: bounded RAM records, one per initialized exit render attempt.
+ * active index is owned by the serialized renderer under BMP_LOCK.
+ * Pointers/generation are snapshots, not proof of pixel/frame identity.
+ */
+#define GD5D4_G10G_MAX 8U
+struct gd5d4_g10g_record
+{
+    uint32_t step, request, lock, source, scan, exec0, exec1, render_ret, ret;
+    uint32_t ready0, active0, gen0, ready1, active1, gen1, source_addr, rc;
+};
+static volatile struct gd5d4_g10g_record gd5d4_g10g_rows[GD5D4_G10G_MAX];
+static volatile uint32_t gd5d4_g10g_count = 0;
+static volatile uint32_t gd5d4_g10g_dropped = 0;
+static int gd5d4_g10g_active = -1;
+static const char gd5d4_g10g_marker[] __attribute__((used)) =
+    "GHOST10G-EXIT-FRAME-TIMING";
+static const char gd5d4_g10h_marker[] __attribute__((used)) =
+    "GHOST10H-EXIT-ACTIVE-SOURCE";
+static const char gd5d4_g10i_marker[] __attribute__((used)) =
+    "GHOST10I-EXIT-SPARSE-ALPHA";
+/* GHOST10J worker-only RAM events; bounded, no render-time FIO.
+ * Codes: 1 loop, 2 safe_lv, 3/4 G1 dump, 5/6 exit dump, 7/8 arm,
+ * 9/10 wait, 11/12 retry sleep, 13 renderer, 14/15 clear-both,
+ * 16/17 begin-visible, 18/19 state select, 20/21 cleanup, 22 return.
+ */
+#define GD5D4_G10J_MAX 16U
+/* GHOST10P: first 2000ms stay RAM-only; ACTIVE policy stays750ms.
+ * A later automatic dump can still stall LV: this is a bounded control,
+ * not a permanent nonblocking logging implementation.
+ */
+#define GD5D4_G10M_WINDOW_MS 2000U
+#define GD5D4_G10P_ACTIVE_MS 750U
+#define GD5D4_G10P_SAMPLE_MS 90U
+static uint32_t gd5d4_g10p_sample_ms;
+static const char gd5d4_g10p_marker[] __attribute__((used)) =
+    "GHOST10P-BOUNDED-POSTEXIT-TRACE";
+static volatile uint32_t gd5d4_g10m_post_ms = 0;
+static const char gd5d4_g10m_marker[] __attribute__((used)) =
+    "GHOST10M-POSTEXIT-RAM-WINDOW";
+static const char gd5d4_g10n_marker[] __attribute__((used)) =
+    "GHOST10N-POSTEXIT-ACTIVE-CONTINUITY";
+static int gd5d4_g10m_window_active(void)
+{
+    return gd5d4_g10m_post_ms &&
+        (uint32_t)((uint32_t)get_ms_clock() - gd5d4_g10m_post_ms) <
+            GD5D4_G10M_WINDOW_MS;
+}
+static int gd5d4_g10m_capture(void)
+{
+    return (gd5d4_z31y_exit_pending &&
+        gd5d4_z31y_exit_fade_step >= 1 &&
+        gd5d4_z31y_exit_fade_step <= 4) || gd5d4_g10m_window_active();
+}
+struct gd5d4_g10j_event { uint32_t ms, step, code, data; };
+static volatile struct gd5d4_g10j_event gd5d4_g10j_events[GD5D4_G10J_MAX];
+static volatile uint32_t gd5d4_g10j_count = 0, gd5d4_g10j_dropped = 0;
+static const char gd5d4_g10j_marker[] __attribute__((used)) =
+    "GHOST10J-EXIT-WORKER-GAP-TRACE";
+static const char gd5d4_g10k_marker[] __attribute__((used)) =
+    "GHOST10K-EXIT-STALL-GATE";
+static const char gd5d4_g10l_marker[] __attribute__((used)) =
+    "GHOST10L-EXIT-FULL-ALPHA-CONTROL";
+static void gd5d4_g10j_stamp(uint32_t code, uint32_t data)
+{
+    /* Keep only worker renderer enter/return pairs after release.
+     * The omitted event codes are intentional sampling, not event drops. */
+    if (!gd5d4_g10m_capture() ||
+        (!gd5d4_z31y_exit_pending && code != 13U && code != 22U))
+        return;
+    uint32_t i = gd5d4_g10j_count;
+    if (i >= GD5D4_G10J_MAX) { gd5d4_g10j_dropped++; return; }
+    gd5d4_g10j_events[i].ms = (uint32_t)get_ms_clock();
+    gd5d4_g10j_events[i].step = gd5d4_z31y_exit_fade_step;
+    gd5d4_g10j_events[i].code = code;
+    gd5d4_g10j_events[i].data = data;
+    gd5d4_g10j_count = i + 1;
+}
+static volatile uint32_t gd5d4_g10e_phase[11];
+static volatile uint32_t gd5d4_g10e_attempts = 0;
+static const char gd5d4_g10e_build_marker[] __attribute__((used)) =
+    "GHOST10E-EXIT-PAN-TIMING";
+static volatile uint32_t gd5d4_g10c_exit_arm_ms = 0;
+static volatile uint32_t gd5d4_g10c_menu_drop_ms = 0;
+static volatile uint32_t gd5d4_g10c_safe_lv_ms = 0;
+static volatile uint32_t gd5d4_g10c_clear_ms = 0;
+static volatile uint32_t gd5d4_g10c_postexit_zebra_ms = 0;
+static volatile uint32_t gd5d4_g10c_release_ms = 0;
+static volatile uint32_t gd5d4_g10c_blocked_ms = 0;
+
+static volatile int gd5d4_g10c_fade_rc = 0x7fffffff;
+static volatile int gd5d4_g10c_complete_dumped = 0;
+static volatile int gd5d4_g10c_blocked_dumped = 0;
+
+static const char
+gd5d4_ghost10c_build_marker[]
+__attribute__((used)) =
+    "GHOST10C-EXIT-LIFECYCLE-TRACE";
+
+static const char
+gd5d4_ghost10a_build_marker[]
+__attribute__((used)) =
+    "GHOST10A-DETERMINISTIC-EXIT-FADE";
+
+static const char
+gd5d4_ghost10b_build_marker[]
+__attribute__((used)) =
+    "GHOST10B-FROZEN-FRAME-FADEIN";
+
+static const char
+gd5d4_ghost09a_build_marker[]
+__attribute__((used)) =
+    "GHOST09A-ENTRY-COMMIT-EXIT-FRAME-FADE";
+
+
+/*
+ * GD-D6-ZEBRA31Y-B-MENU-LIVE-COMPOSITE
+ *
+ * One bit per logical Zebra 4x2 cell:
+ * 180 * 240 = 43,200 cells = 5,400 bytes.
+ */
+/*
+ * Z31Y-D:
+ *
+ * One bit per logical Zebra 4x2 cell.
+ *
+ * 720 / 4 = 180 columns
+ * 480 / 2 = 240 rows
+ * 180 * 240 = 43200 cells
+ * 43200 / 8 = 5400 bytes
+ *
+ * 32-bit packing gives one word lookup per changed Zebra cell.
+ */
+#define GD5D4_Z31Y_CELL_COLS       180U
+#define GD5D4_Z31Y_CELL_ROWS       240U
+#define GD5D4_Z31Y_CELL_COUNT      43200U
+#define GD5D4_Z31Y_CELL_MASK_WORDS 1350U
+
+uint32_t
+gd5d4_z31y_menu_cell_mask
+    [GD5D4_Z31Y_CELL_MASK_WORDS];
+
+volatile uint32_t
+gd5d4_z31y_menu_generation = 0;
+
+volatile int
+gd5d4_z31y_menu_active = 0;
+
+
+/*
+ * GD-D6-ZEBRA31Y-F1-TRANSITION-BRIDGE
+ *
+ * Keep READY-driven Zebra alive across the two short ML-menu
+ * ownership gaps:
+ *
+ *   normal LV -> menu host
+ *   menu host -> normal LV
+ *
+ * Zebra only. Histogram/Waveform are deliberately excluded.
+ */
+static volatile int
+gd5d4_z31y_transition_bridge_active = 0;
+
+
+/*
+ * GD-D6-ZEBRA31Y-G6J2Z-LIVE-BRIDGE-CUTOFF
+ *
+ * Persistent synchronous cutoff for the Z31Y entry bridge.
+ *
+ * menu.c raises this only after:
+ *
+ *   CURRENT_GUI_MODE == 0x4A
+ *   + G6J2W GraphicSystemFinish completion.
+ *
+ * From that instant an in-flight Zebra renderer may finish only
+ * if it already passed its final guard while owning BMP_LOCK.
+ * First ML publication uses the same BMP_LOCK, so it cannot be
+ * overtaken by a late Zebra present.
+ */
+volatile int
+gd5d4_z31y_late_handoff_inhibit = 0;
+
+
+/*
+ * FAD05-LIVE-FADE-FRESH-FRAMES
+ *
+ * 255 = ordinary Zebra opacity.
+ *
+ * menu.c lowers this only during the short pre-host DELETE
+ * transition while late_handoff_inhibit remains zero.
+ *
+ * A fresh Zebra render therefore follows the current ACTIVE
+ * Canon frame while being born already at the requested fade
+ * opacity.
+ */
+volatile unsigned int
+gd5d4_fad05_alpha_scale_5d4 = 255U;
+/* Only synchronous entry renderer sets this under BMP_LOCK. */
+static int gd5d4_g10t_entry_render;
+static volatile int gd5d4_g11i_info_busy;
+static int gd5d4_g11i_info_render;
+static volatile int gd5d4_g11i_info_return_pending;
+static volatile uint32_t gd5d4_g11i_info_wait_ms;
+static const char gd5d4_g10t_marker[] __attribute__((used)) =
+    "GHOST10T-FRESH-FRAME-ENTRY-FADE";
+
+static const char
+gd5d4_z31y_f1_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA31Y-F1-TRANSITION-BRIDGE";
+
+
+/*
+ * GD-D6-ZEBRA31Y-F2-RESTORE-LEGACY-EXIT
+ *
+ * Keep the F1 entry experiment.
+ *
+ * On ML-menu exit, Zebra no longer tries to bridge Canon
+ * 0x4A -> 0. It immediately relinquishes logical ownership
+ * and leaves the existing menu.c handoff untouched.
+ */
+static const char
+gd5d4_z31y_f2_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA31Y-F2-RESTORE-LEGACY-EXIT";
+
+static const char
+gd5d4_z31y_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA31Y-B-MENU-LIVE-COMPOSITE";
+
+
+static const char
+gd5d4_z31y_d_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA31Y-D-CELLMASK-5400";
+
+
+
+
+
+static inline int
+gd5d4_z31y_menu_cell_covered(
+    int x,
+    int y
+)
+{
+    if (
+        (unsigned)x >= 720 ||
+        (unsigned)y >= 480
+    )
+        return 0;
+
+    const uint32_t cx =
+        ((uint32_t)x) >> 2;
+
+    const uint32_t cy =
+        ((uint32_t)y) >> 1;
+
+    const uint32_t cell =
+        cy * GD5D4_Z31Y_CELL_COLS +
+        cx;
+
+    return
+        (
+            gd5d4_z31y_menu_cell_mask[
+                cell >> 5
+            ] >>
+            (cell & 31)
+        ) & 1U;
+}
+
+
+/*
+ * GD-D6-ZEBRA31P-R2-COMMIT-DRIVEN-ONESHOT
+ *
+ * Canon 5D4.133 DispVram one-shot completion callback.
+ *
+ * Static RE:
+ *   DispVram +0x48 = one-shot callback
+ *   DispVram +0x4C = callback argument
+ *
+ * FE1196F2 performs READY -> ACTIVE first, then invokes this
+ * callback and stores its return value back into +0x48.
+ *
+ * Therefore returning zero lets Canon retire the one-shot.
+ *
+ * Absolutely no rendering, XIMR access, menu work or allocation
+ * is allowed from this callback.
+ */
+static const char
+gd5d4_z31p_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA31P-R2-COMMIT-DRIVEN-ONESHOT";
+
+
+static const char
+gd5d4_z31q_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA31Q-READY-ONLY-COMMIT";
+
+
+static const char
+gd5d4_z31r_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA31R-READY-FULLFRAME-COMMIT";
+
+
+static const char
+gd5d4_z31s_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA31S-READY-FULLFRAME-DELTA";
+
+
+static const char
+gd5d4_z31t_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA31T-READY-FULLFRAME-Y6";
+
+
+static const char
+gd5d4_z31u_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA31U-READY-Y6-CLASSIC-FILL";
+
+
+static const char
+gd5d4_z31v_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA31V-ADAPTIVE-EDGE-Y2";
+
+
+static const char
+gd5d4_z31w_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA31W-Y246-ALPHA98-FEATHER";
+
+/*
+ * GD-D6-ZEBRA31W
+ *
+ * OVER presentation states:
+ *
+ *   0 = transparent
+ *   1 = threshold feather
+ *   2 = normal Zebra
+ *
+ * State 1 is exactly the first luma code above threshold.
+ * No extra YUV read is required.
+ */
+static inline uint8_t
+gd5d4_z31w_over_state(
+    int Y,
+    int zlh
+)
+{
+    if (Y <= zlh)
+        return 0;
+
+    if (Y == zlh + 1)
+        return 1;
+
+    return 2;
+}
+
+static const char
+gd5d4_z31x_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA31X-OVER-UNDER";
+
+/*
+ * GD-D6-ZEBRA31X
+ *
+ * Combined Luma Zebra state.
+ *
+ * zlh already becomes 255 when OVER is disabled.
+ * zll already becomes 0 when UNDER is disabled.
+ *
+ * Therefore no per-sample configuration branches are needed.
+ *
+ * State:
+ *   0 = transparent
+ *   1 = OVER feather
+ *   2 = OVER normal
+ *   3 = UNDER normal
+ */
+/* GHOST11E: spatial UYVY pair average from the current frame only.
+ * Same aligned word load; no frame history, new buffers or waits.
+ * Identical adjacent luminances keep the original classification.
+ */
+static inline int gd5d4_g11e_pair_luma(uint32_t word)
+{
+    return (((word >> 8) & 0xFFU) + (word >> 24) + 1U) >> 1;
+}
+
+static inline uint8_t
+gd5d4_z31x_luma_state(
+    int Y,
+    int zlh,
+    int zll
+)
+{
+    const uint8_t over =
+        gd5d4_z31w_over_state(
+            Y,
+            zlh
+        );
+
+    if (over)
+        return over;
+
+    if (Y < zll)
+        return 3;
+
+    return 0;
+}
+
+
+/*
+ * Collapse presentation states into threshold classes
+ * for adaptive Y2 edge detection:
+ *
+ *   0 = no Zebra
+ *   1 = OVER
+ *   2 = UNDER
+ *
+ * OVER feather/full therefore do not trigger extra YUV reads.
+ */
+static inline uint8_t
+gd5d4_z31x_state_class(
+    uint8_t state
+)
+{
+    if (state == 3)
+        return 2;
+
+    if (state != 0)
+        return 1;
+
+    return 0;
+}
+
+
+static struct semaphore *
+gd5d4_z31p_commit_sem = 0;
+
+static volatile uint32_t
+gd5d4_z31p_commit_generation = 0;
+
+
+/*
+ * GD-D6-ZEBRA31Y-G1-ENTRY-COMMIT-TIMELINE
+ *
+ * Diagnostic only.
+ *
+ * Capture the LV -> ML-menu transition entirely in RAM.
+ * No FIO is permitted while the transition is active.
+ *
+ * Commit samples are written only by the Canon READY->ACTIVE
+ * completion callback.  Milestones are written from normal
+ * menu/task context.
+ *
+ * The trace is dumped to card only after ML has closed and
+ * ordinary LiveView is stable again.
+ */
+#define GD5D4_G1_MAX_COMMITS 96U
+
+static volatile int
+gd5d4_g1_session = 0;
+
+static volatile int
+gd5d4_g1_commit_capture = 0;
+
+static volatile int
+gd5d4_g1_exit_seen = 0;
+
+static volatile int
+gd5d4_g1_dumped = 0;
+
+static volatile uint32_t
+gd5d4_g1_run = 0;
+
+static volatile uint32_t
+gd5d4_g1_entry_ms = 0;
+
+static volatile uint32_t
+gd5d4_g1_entry_gen = 0;
+
+static volatile uint32_t
+gd5d4_g1_entry_gui = 0;
+
+/*
+ * G6J3H-R6:
+ * measure the actual SetGUIRequestMode(0x4A) call interval.
+ */
+static volatile uint32_t
+gd5d4_g1_raw4a_pre_ms = 0;
+
+static volatile uint32_t
+gd5d4_g1_raw4a_post_ms = 0;
+
+/*
+ * G6J3H-R9-GS-EXACT-TIMELINE
+ *
+ * Diagnostic only.
+ *
+ * Observe the Canon GraphicSystemFinish gate independently
+ * from the existing lifecycle decision:
+ *
+ *   first CURRENT_GUI_MODE == 0x4A
+ *   first generation != pre-request snapshot
+ *   first generation-changed + busy == 0
+ *   actual entry into the existing handoff branch
+ *
+ * No rendering/lifecycle policy change.
+ */
+static volatile uint32_t
+gd5d4_g1_gui4a_seen_ms = 0;
+
+static volatile uint32_t
+gd5d4_g1_gs_gen_changed_ms = 0;
+
+static volatile uint32_t
+gd5d4_g1_gs_busy_zero_ms = 0;
+
+static volatile uint32_t
+gd5d4_g1_gs_handoff_ms = 0;
+
+static volatile uint32_t
+gd5d4_g1_gs_gen_before = 0;
+
+static volatile uint32_t
+gd5d4_g1_gs_gen_at_change = 0;
+
+static volatile uint32_t
+gd5d4_g1_gs_busy_at_change = 0;
+
+static volatile uint32_t
+gd5d4_g1_gs_gen_at_busy_zero = 0;
+
+static volatile uint32_t
+gd5d4_g1_gs_gen_at_handoff = 0;
+
+static volatile uint32_t
+gd5d4_g1_gs_busy_at_handoff = 0;
+
+
+static volatile uint32_t
+gd5d4_g1_mode4a_ms = 0;
+
+static volatile uint32_t
+gd5d4_g1_mode4a_gen = 0;
+
+static volatile uint32_t
+gd5d4_g1_menu_shown_ms = 0;
+
+static volatile uint32_t
+gd5d4_g1_menu_shown_gen = 0;
+
+static volatile uint32_t
+gd5d4_g1_menu_active_ms = 0;
+
+static volatile uint32_t
+gd5d4_g1_menu_active_gen = 0;
+
+static volatile uint32_t
+gd5d4_g1_menu_generation = 0;
+
+static volatile uint32_t
+gd5d4_g1_exit_ms = 0;
+
+static volatile uint32_t
+gd5d4_g1_exit_gen = 0;
+
+static volatile uint32_t
+gd5d4_g1_commit_count = 0;
+
+static volatile uint32_t
+gd5d4_g1_commit_dropped = 0;
+
+static volatile uint32_t
+gd5d4_g1_commit_ms[GD5D4_G1_MAX_COMMITS];
+
+static volatile uint32_t
+gd5d4_g1_commit_gen[GD5D4_G1_MAX_COMMITS];
+
+
+/*
+ * GD-D6-ZEBRA31Y-G2-ARM-SLOT-TIMELINE
+ *
+ * Diagnostic only.
+ *
+ * Distinguish:
+ *
+ *   Canon READY/commit pause
+ *
+ * from:
+ *
+ *   ML one-shot callback not being rearmed
+ *
+ * or:
+ *
+ *   +0x48 ownership changing during LV -> ML entry.
+ *
+ * RAM only during the transition.
+ */
+#define GD5D4_G2_MAX_ARMS 96U
+
+static volatile uint32_t
+gd5d4_g2_arm_count = 0;
+
+static volatile uint32_t
+gd5d4_g2_arm_dropped = 0;
+
+static volatile uint32_t
+gd5d4_g2_arm_ms[GD5D4_G2_MAX_ARMS];
+
+static volatile uint32_t
+gd5d4_g2_arm_gen[GD5D4_G2_MAX_ARMS];
+
+static volatile uint32_t
+gd5d4_g2_arm_before[GD5D4_G2_MAX_ARMS];
+
+static volatile uint32_t
+gd5d4_g2_arm_after[GD5D4_G2_MAX_ARMS];
+
+static volatile uint32_t
+gd5d4_g2_arm_result[GD5D4_G2_MAX_ARMS];
+
+static volatile uint32_t
+gd5d4_g2_mode4a_slot = 0;
+
+static volatile uint32_t
+gd5d4_g2_menu_shown_slot = 0;
+
+static volatile uint32_t
+gd5d4_g2_menu_active_slot = 0;
+
+static const char
+gd5d4_g2_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA31Y-G2-ARM-SLOT-TIMELINE";
+
+
+/*
+ * GD-D6-ZEBRA31Y-G3-BMP-LOCK-TIMELINE
+ *
+ * RAM-only timing around the shared BMP_LOCK used by:
+ *
+ *   - READY-driven Zebra rendering
+ *   - first ML-menu layer1 publication
+ *
+ * No lifecycle/render policy change.
+ */
+static const char
+gd5d4_g3_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA31Y-G3-BMP-LOCK-TIMELINE";
+
+static volatile uint32_t
+gd5d4_g3_serial_enter_ms = 0;
+
+static volatile uint32_t
+gd5d4_g3_serial_lock_ms = 0;
+
+static volatile uint32_t
+gd5d4_g3_render_return_ms = 0;
+
+static volatile uint32_t
+gd5d4_g3_serial_return_ms = 0;
+
+static volatile uint32_t
+gd5d4_g3_serial_rc = 0xFFFFFFFF;
+
+static volatile uint32_t
+gd5d4_g3_zebra_enter_ms = 0;
+
+static volatile uint32_t
+gd5d4_g3_begin_done_ms = 0;
+
+static volatile uint32_t
+gd5d4_g3_begin_rc = 0xFFFFFFFF;
+
+static volatile uint32_t
+gd5d4_g3_before_execute_ms = 0;
+
+static volatile uint32_t
+gd5d4_g3_after_execute_ms = 0;
+
+static volatile uint32_t
+gd5d4_g3_execute_rc = 0xFFFFFFFF;
+
+static volatile uint32_t
+gd5d4_g3_menu_wait_ms = 0;
+
+static volatile uint32_t
+gd5d4_g3_menu_lock_ms = 0;
+
+static volatile uint32_t
+gd5d4_g3_menu_publish_return_ms = 0;
+
+static volatile uint32_t
+gd5d4_g3_menu_unlock_ms = 0;
+
+static volatile uint32_t
+gd5d4_g3_menu_publish_rc = 0xFFFFFFFF;
+
+
+/*
+ * GD-D6-ZEBRA31Y-G4-PER-RENDER-LOCK-TIMELINE
+ *
+ * G3 used one timestamp per stage for the whole transition.
+ * That is insufficient when several READY-driven render calls
+ * occur before first ML-menu publication.
+ *
+ * G4 stores each serialized render invocation independently.
+ */
+#define GD5D4_G4_MAX_RENDER_CALLS 16U
+
+static const char
+gd5d4_g4_build_marker[]
+__attribute__((used)) =
+    "Z31Y-G4";
+
+static volatile uint32_t
+gd5d4_g4_count = 0;
+
+static volatile uint32_t
+gd5d4_g4_dropped = 0;
+
+static volatile uint32_t
+gd5d4_g4_enter_ms[GD5D4_G4_MAX_RENDER_CALLS];
+
+static volatile uint32_t
+gd5d4_g4_lock_ms[GD5D4_G4_MAX_RENDER_CALLS];
+
+static volatile uint32_t
+gd5d4_g4_render_ret_ms[GD5D4_G4_MAX_RENDER_CALLS];
+
+static volatile uint32_t
+gd5d4_g4_return_ms[GD5D4_G4_MAX_RENDER_CALLS];
+
+static volatile uint32_t
+gd5d4_g4_gen[GD5D4_G4_MAX_RENDER_CALLS];
+
+static volatile uint32_t
+gd5d4_g4_gui[GD5D4_G4_MAX_RENDER_CALLS];
+
+static volatile uint32_t
+gd5d4_g4_menu_shown[GD5D4_G4_MAX_RENDER_CALLS];
+
+static volatile uint32_t
+gd5d4_g4_menu_active[GD5D4_G4_MAX_RENDER_CALLS];
+
+static volatile uint32_t
+gd5d4_g4_rc[GD5D4_G4_MAX_RENDER_CALLS];
+
+
+/*
+ * GD-D6-ZEBRA31Y-G6J3C-PER-RENDER-PHASE-TIMELINE
+ *
+ * Diagnostic only.
+ *
+ * Split each G4 render into:
+ *
+ *   BMP lock
+ *     -> begin_visible done
+ *     -> state/full-clear prep done
+ *     -> Zebra Y6/Y2 + delta writes done
+ *     -> final fence / pre-XIMR
+ *     -> post-XIMR
+ *
+ * Also count the amount of real Zebra work so a long render can
+ * be distinguished from a large delta-update burst.
+ */
+static const char
+gd5d4_g6j3c_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA31Y-G6J3C-PER-RENDER-PHASE-TIMELINE";
+
+static volatile uint32_t
+gd5d4_g4_active_index = 0xFFFFFFFFU;
+
+static volatile uint32_t
+gd5d4_g4_begin_done_ms[GD5D4_G4_MAX_RENDER_CALLS];
+
+static volatile uint32_t
+gd5d4_g4_prep_done_ms[GD5D4_G4_MAX_RENDER_CALLS];
+
+static volatile uint32_t
+gd5d4_g4_scan_done_ms[GD5D4_G4_MAX_RENDER_CALLS];
+
+static volatile uint32_t
+gd5d4_g4_pre_exec_ms[GD5D4_G4_MAX_RENDER_CALLS];
+
+static volatile uint32_t
+gd5d4_g4_post_exec_ms[GD5D4_G4_MAX_RENDER_CALLS];
+
+static volatile uint32_t
+gd5d4_g4_full_clear[GD5D4_G4_MAX_RENDER_CALLS];
+
+static volatile uint32_t
+gd5d4_g4_refined_cells[GD5D4_G4_MAX_RENDER_CALLS];
+
+static volatile uint32_t
+gd5d4_g4_changed_cells[GD5D4_G4_MAX_RENDER_CALLS];
+
+static volatile uint32_t
+gd5d4_g4_changed_pairs[GD5D4_G4_MAX_RENDER_CALLS];
+
+static volatile uint32_t
+gd5d4_g4_rearm_calls[GD5D4_G4_MAX_RENDER_CALLS];
+
+static volatile uint32_t
+gd5d4_g4_rearm_ms[GD5D4_G4_MAX_RENDER_CALLS];
+
+/*
+ * GD-D6-ZEBRA31Y-G6J3D-R5-SCAN-XIMR-STALL-SPLIT
+ *
+ * Diagnostic only.
+ *
+ * b0..b7 = first timestamp of eight dynamic
+ *           bands across the existing Y6 scan.
+ *
+ * s0 = immediately before sync_caches()
+ * s1 = immediately after sync_caches()
+ * sx = immediately after XimrExe(ctx)
+ */
+/*
+ * G6J3D-R6:
+ * Increase diagnostic scan resolution from 8 to 16 bands.
+ * Rendering algorithm itself is unchanged.
+ */
+#define GD5D4_G4_SCAN_BANDS 16U
+
+
+static volatile uint32_t
+gd5d4_g4_scan_band_ms[
+    GD5D4_G4_MAX_RENDER_CALLS
+][GD5D4_G4_SCAN_BANDS];
+
+static volatile uint32_t
+gd5d4_g4_sync0_ms[
+    GD5D4_G4_MAX_RENDER_CALLS
+];
+
+static volatile uint32_t
+gd5d4_g4_sync1_ms[
+    GD5D4_G4_MAX_RENDER_CALLS
+];
+
+static volatile uint32_t
+gd5d4_g4_ximr_ms[
+    GD5D4_G4_MAX_RENDER_CALLS
+];
+
+
+void
+gd5d4_g4_compositor_stamp(
+    int phase
+)
+{
+    uint32_t i =
+        gd5d4_g4_active_index;
+
+    if (i >= GD5D4_G4_MAX_RENDER_CALLS)
+        return;
+
+    uint32_t now =
+        (uint32_t)get_ms_clock();
+
+    if (phase == 0)
+        gd5d4_g4_sync0_ms[i] = now;
+    else if (phase == 1)
+        gd5d4_g4_sync1_ms[i] = now;
+    else if (phase == 2)
+        gd5d4_g4_ximr_ms[i] = now;
+}
+
+static inline void
+gd5d4_g4_phase_stamp(
+    volatile uint32_t *slots
+)
+{
+    uint32_t i =
+        gd5d4_g4_active_index;
+
+    if (i < GD5D4_G4_MAX_RENDER_CALLS)
+        slots[i] =
+            (uint32_t)get_ms_clock();
+}
+
+
+
+static inline int
+gd5d4_g3_trace_active(void)
+{
+    return
+        gd5d4_g1_session &&
+        gd5d4_layer1_menu_entry_pending;
+}
+
+
+void
+gd5d4_g3_menu_lock_wait_start(void)
+{
+    if (
+        gd5d4_g3_trace_active() &&
+        !gd5d4_g3_menu_wait_ms
+    )
+    {
+        gd5d4_g3_menu_wait_ms =
+            (uint32_t)get_ms_clock();
+    }
+}
+
+
+void
+gd5d4_g3_menu_lock_acquired(void)
+{
+    if (
+        gd5d4_g3_trace_active() &&
+        !gd5d4_g3_menu_lock_ms
+    )
+    {
+        gd5d4_g3_menu_lock_ms =
+            (uint32_t)get_ms_clock();
+    }
+}
+
+
+void
+gd5d4_g3_menu_publish_return(int rc)
+{
+    if (
+        gd5d4_g3_trace_active() &&
+        !gd5d4_g3_menu_publish_return_ms
+    )
+    {
+        gd5d4_g3_menu_publish_return_ms =
+            (uint32_t)get_ms_clock();
+
+        gd5d4_g3_menu_publish_rc =
+            (uint32_t)rc;
+    }
+}
+
+
+void
+gd5d4_g3_menu_lock_released(void)
+{
+    if (
+        gd5d4_g1_session &&
+        !gd5d4_g3_menu_unlock_ms
+    )
+    {
+        gd5d4_g3_menu_unlock_ms =
+            (uint32_t)get_ms_clock();
+    }
+}
+
+
+
+static uint32_t
+gd5d4_g2_read_commit_slot(void)
+{
+    uint32_t base =
+        DISP_VRAM_STRUCT_PTR;
+
+    if (!base)
+        return 0xFFFFFFFF;
+
+    return
+        *(volatile uint32_t *)
+            (base + 0x48);
+}
+
+
+
+/*
+ * GHOST03-AB-PRESENT-SEQUENCE-PROBE
+ * RAM state lives in compositor.c.
+ */
+extern volatile uint32_t gd5d4_ghost03_present_seq_5d4;
+
+extern volatile uint32_t gd5d4_ghost03_clear_seq_5d4;
+extern volatile uint32_t gd5d4_ghost03_clear_disp_5d4;
+extern volatile uint32_t gd5d4_ghost03_clear_vis_5d4;
+
+extern volatile uint32_t gd5d4_ghost03_begin_seq_5d4;
+extern volatile uint32_t gd5d4_ghost03_begin_disp_5d4;
+extern volatile uint32_t gd5d4_ghost03_begin_buf_5d4;
+
+extern volatile uint32_t gd5d4_ghost03_pre_seq_5d4;
+extern volatile uint32_t gd5d4_ghost03_pre_disp_5d4;
+extern volatile uint32_t gd5d4_ghost03_pre_back_5d4;
+
+extern volatile uint32_t gd5d4_ghost03_post_seq_5d4;
+extern volatile uint32_t gd5d4_ghost03_post_disp_5d4;
+extern volatile uint32_t gd5d4_ghost03_post_rc_5d4;
+
+extern volatile uint32_t gd5d4_ghost03_flags_5d4;
+
+extern volatile uint32_t gd5d4_ghost04_seq_5d4;
+extern volatile uint32_t gd5d4_ghost04_kind_5d4;
+extern volatile uint32_t gd5d4_ghost04_caller_5d4;
+
+
+void
+gd5d4_g1_start_entry_trace(void)
+{
+    /*
+     * get_ms_clock() is taken before masking IRQ/FIQ.
+     *
+     * The critical section only resets/publishes RAM state so the
+     * completion callback can never observe a half-reset trace.
+     */
+    uint32_t now =
+        (uint32_t)get_ms_clock();
+
+    uint32_t old_irq =
+        cli();
+
+    gd5d4_g1_commit_capture = 0;
+
+    gd5d4_g1_run++;
+
+    if (gd5d4_g1_run == 0)
+        gd5d4_g1_run = 1;
+
+    gd5d4_g1_entry_ms = now;
+    gd5d4_g1_entry_gen =
+        gd5d4_z31p_commit_generation;
+    gd5d4_g1_entry_gui =
+        CURRENT_GUI_MODE;
+
+    gd5d4_g1_raw4a_pre_ms = 0;
+    gd5d4_g1_raw4a_post_ms = 0;
+
+    gd5d4_g1_gui4a_seen_ms = 0;
+    gd5d4_g1_gs_gen_changed_ms = 0;
+    gd5d4_g1_gs_busy_zero_ms = 0;
+    gd5d4_g1_gs_handoff_ms = 0;
+
+    gd5d4_g1_gs_gen_before = 0;
+    gd5d4_g1_gs_gen_at_change = 0;
+    gd5d4_g1_gs_busy_at_change = 0;
+    gd5d4_g1_gs_gen_at_busy_zero = 0;
+    gd5d4_g1_gs_gen_at_handoff = 0;
+    gd5d4_g1_gs_busy_at_handoff = 0;
+
+    gd5d4_g1_mode4a_ms = 0;
+    gd5d4_g1_mode4a_gen = 0;
+
+    gd5d4_g1_menu_shown_ms = 0;
+    gd5d4_g1_menu_shown_gen = 0;
+
+    gd5d4_g1_menu_active_ms = 0;
+    gd5d4_g1_menu_active_gen = 0;
+    gd5d4_g1_menu_generation = 0;
+
+    gd5d4_g1_exit_ms = 0;
+    gd5d4_g1_exit_gen = 0;
+
+    gd5d4_g1_commit_count = 0;
+    gd5d4_g1_commit_dropped = 0;
+
+    gd5d4_g2_arm_count = 0;
+    gd5d4_g2_arm_dropped = 0;
+
+    gd5d4_g2_mode4a_slot = 0;
+    gd5d4_g2_menu_shown_slot = 0;
+    gd5d4_g2_menu_active_slot = 0;
+
+    gd5d4_g3_serial_enter_ms = 0;
+    gd5d4_g3_serial_lock_ms = 0;
+    gd5d4_g3_render_return_ms = 0;
+    gd5d4_g3_serial_return_ms = 0;
+    gd5d4_g3_serial_rc = 0xFFFFFFFF;
+
+    gd5d4_g3_zebra_enter_ms = 0;
+    gd5d4_g3_begin_done_ms = 0;
+    gd5d4_g3_begin_rc = 0xFFFFFFFF;
+    gd5d4_g3_before_execute_ms = 0;
+    gd5d4_g3_after_execute_ms = 0;
+    gd5d4_g3_execute_rc = 0xFFFFFFFF;
+
+    gd5d4_g3_menu_wait_ms = 0;
+    gd5d4_g3_menu_lock_ms = 0;
+    gd5d4_g3_menu_publish_return_ms = 0;
+    gd5d4_g3_menu_unlock_ms = 0;
+    gd5d4_g3_menu_publish_rc = 0xFFFFFFFF;
+
+    gd5d4_g4_count = 0;
+    gd5d4_g4_dropped = 0;
+    gd5d4_g4_active_index = 0xFFFFFFFFU;
+
+    gd5d4_g1_exit_seen = 0;
+    gd5d4_g1_dumped = 0;
+
+    gd5d4_g1_session = 1;
+    gd5d4_g1_commit_capture = 1;
+
+    sei(old_irq);
+}
+
+
+void
+gd5d4_g1_mark_raw4a(uint32_t post)
+{
+    if (!gd5d4_g1_session)
+        return;
+
+    if (post)
+    {
+        if (!gd5d4_g1_raw4a_post_ms)
+            gd5d4_g1_raw4a_post_ms =
+                (uint32_t)get_ms_clock();
+    }
+    else
+    {
+        if (!gd5d4_g1_raw4a_pre_ms)
+            gd5d4_g1_raw4a_pre_ms =
+                (uint32_t)get_ms_clock();
+    }
+}
+
+void
+gd5d4_g1_mark_gs_poll(
+    uint32_t gui,
+    uint32_t gen_before,
+    uint32_t gen_now,
+    uint32_t busy
+)
+{
+    if (!gd5d4_g1_session)
+        return;
+
+    uint32_t now =
+        (uint32_t)get_ms_clock();
+
+    gd5d4_g1_gs_gen_before =
+        gen_before;
+
+    if (
+        !gd5d4_g1_gui4a_seen_ms &&
+        gui == 0x4A
+    )
+    {
+        gd5d4_g1_gui4a_seen_ms =
+            now;
+    }
+
+    if (
+        !gd5d4_g1_gs_gen_changed_ms &&
+        gen_now != gen_before
+    )
+    {
+        gd5d4_g1_gs_gen_changed_ms =
+            now;
+
+        gd5d4_g1_gs_gen_at_change =
+            gen_now;
+
+        gd5d4_g1_gs_busy_at_change =
+            busy;
+    }
+
+    if (
+        !gd5d4_g1_gs_busy_zero_ms &&
+        gen_now != gen_before &&
+        busy == 0
+    )
+    {
+        gd5d4_g1_gs_busy_zero_ms =
+            now;
+
+        gd5d4_g1_gs_gen_at_busy_zero =
+            gen_now;
+    }
+}
+
+
+void
+gd5d4_g1_mark_gs_handoff(
+    uint32_t gen_before,
+    uint32_t gen_now,
+    uint32_t busy
+)
+{
+    if (
+        !gd5d4_g1_session ||
+        gd5d4_g1_gs_handoff_ms
+    )
+        return;
+
+    gd5d4_g1_gs_handoff_ms =
+        (uint32_t)get_ms_clock();
+
+    gd5d4_g1_gs_gen_before =
+        gen_before;
+
+    gd5d4_g1_gs_gen_at_handoff =
+        gen_now;
+
+    gd5d4_g1_gs_busy_at_handoff =
+        busy;
+}
+
+
+void
+gd5d4_g1_mark_mode4a(void)
+{
+    if (
+        !gd5d4_g1_session ||
+        gd5d4_g1_mode4a_ms
+    )
+        return;
+
+    gd5d4_g1_mode4a_ms =
+        (uint32_t)get_ms_clock();
+
+    gd5d4_g1_mode4a_gen =
+        gd5d4_z31p_commit_generation;
+
+    gd5d4_g2_mode4a_slot =
+        gd5d4_g2_read_commit_slot();
+}
+
+
+void
+gd5d4_g1_mark_menu_shown(void)
+{
+    if (
+        !gd5d4_g1_session ||
+        gd5d4_g1_menu_shown_ms
+    )
+        return;
+
+    gd5d4_g1_menu_shown_ms =
+        (uint32_t)get_ms_clock();
+
+    gd5d4_g1_menu_shown_gen =
+        gd5d4_z31p_commit_generation;
+
+    gd5d4_g2_menu_shown_slot =
+        gd5d4_g2_read_commit_slot();
+}
+
+
+void
+gd5d4_g1_mark_menu_active(void)
+{
+    if (
+        !gd5d4_g1_session ||
+        gd5d4_g1_menu_active_ms
+    )
+        return;
+
+    gd5d4_g1_menu_active_ms =
+        (uint32_t)get_ms_clock();
+
+    gd5d4_g1_menu_active_gen =
+        gd5d4_z31p_commit_generation;
+
+    gd5d4_g1_menu_generation =
+        gd5d4_z31y_menu_generation;
+
+    gd5d4_g2_menu_active_slot =
+        gd5d4_g2_read_commit_slot();
+
+    /*
+     * Entry question answered.
+     *
+     * Stop collecting READY callbacks now; leaving the ML menu open
+     * must not fill the diagnostic buffer.
+     */
+    gd5d4_g1_commit_capture = 0;
+}
+
+
+static void
+gd5d4_g1_mark_exit(void)
+{
+    if (
+        !gd5d4_g1_session ||
+        gd5d4_g1_exit_seen
+    )
+        return;
+
+    gd5d4_g1_exit_ms =
+        (uint32_t)get_ms_clock();
+
+    gd5d4_g1_exit_gen =
+        gd5d4_z31p_commit_generation;
+
+    gd5d4_g1_exit_seen = 1;
+}
+
+
+/* GHOST10R: isolate diagnostic file I/O as an observer-effect control.
+ * Keep bounded RAM capture and all source/render/lifecycle policies intact.
+ * No automatic or blocked-DELETE diagnostic writes in this build.
+ */
+#define GD5D4_G10R_DIAG_FIO 0
+static const char gd5d4_g10s_marker[] __attribute__((used)) =
+    "GHOST10S";
+static const char gd5d4_g10r_marker[] __attribute__((used)) =
+    "GHOST10R-NO-DIAGNOSTIC-FIO";
+
+
+/* R61: three timestamps, reuse the existing G1 capture array. */
+void gd5d4_r61_stamp(unsigned int slot)
+{
+    if (gd5d4_g1_session && slot < 3U &&
+        gd5d4_g1_commit_count < GD5D4_G1_MAX_COMMITS - 3U)
+        gd5d4_g1_commit_ms[GD5D4_G1_MAX_COMMITS - 3U + slot] =
+            (uint32_t)get_ms_clock();
+}
+
+static void
+gd5d4_g1_dump_if_stable(int safe_lv)
+{
+#if defined(CONFIG_5D4)
+    /*
+     * R54 — G1-only, minimal one-shot trace.
+     * No new persistent state or diagnostic arrays.
+     * Existing transition safety callsite remains unchanged.
+     */
+    if (!safe_lv || !gd5d4_g1_session ||
+        !gd5d4_g1_exit_seen || gd5d4_g1_dumped)
+        return;
+
+    gd5d4_g1_dumped = 1;
+
+#if GD5D4_G10R_DIAG_FIO
+    FILE *r54_file =
+        FIO_CreateFileOrAppend("ML/LOGS/Z31YG1.TXT");
+
+    if (r54_file)
+    {
+        my_fprintf(
+            r54_file,
+            "R61PH run=%08x e=%08x p=%08x "
+            "f=%08x l=%08x c=%08x\n",
+            gd5d4_g1_run,
+            gd5d4_g1_entry_ms,
+            gd5d4_g1_raw4a_pre_ms,
+            gd5d4_g1_commit_ms[GD5D4_G1_MAX_COMMITS - 3U],
+            gd5d4_g1_commit_ms[GD5D4_G1_MAX_COMMITS - 2U],
+            gd5d4_g1_commit_ms[GD5D4_G1_MAX_COMMITS - 1U]
+        );
+        FIO_CloseFile(r54_file);
+    }
+
+#endif
+    gd5d4_g1_session = 0;
+    return;
+#else
+
+    if (!GD5D4_G10R_DIAG_FIO) return;
+
+    if (
+        !safe_lv ||
+        !gd5d4_g1_session ||
+        !gd5d4_g1_exit_seen ||
+        gd5d4_g1_dumped
+    )
+        return;
+
+    /*
+     * From this point we are back in stable ordinary LiveView.
+     * FIO is now deliberately allowed.
+     */
+    gd5d4_g1_dumped = 1;
+
+    uint32_t dump_ms =
+        (uint32_t)get_ms_clock();
+
+    uint32_t dump_gen =
+        gd5d4_z31p_commit_generation;
+
+    FILE *f =
+        FIO_CreateFileOrAppend(
+            "ML/LOGS/Z31YG4.TXT"
+        );
+
+    if (!f)
+    {
+        gd5d4_g1_session = 0;
+        return;
+    }
+
+    my_fprintf(
+        f,
+        "\n"
+        "========================================\n"
+        " Z31Y-G1 RUN %08x\n"
+        "========================================\n"
+        "ENTRY       ms=%08x gen=%08x gui=%08x\n"
+        "RAW_4A      pre=%08x post=%08x dur=%08x\n"
+        "GS_GATE     gui4a=%08x genchg=%08x busy0=%08x handoff=%08x\n"
+        "GS_DATA     before=%08x genchg=%08x busy_gen=%08x gen_busy0=%08x hand_gen=%08x hand_busy=%08x\n"
+        "MODE_4A     ms=%08x gen=%08x\n"
+        "MENU_SHOWN  ms=%08x gen=%08x\n"
+        "MENU_ACTIVE ms=%08x gen=%08x menugen=%08x\n"
+        "EXIT        ms=%08x gen=%08x\n"
+        "DUMP        ms=%08x gen=%08x\n"
+        "COMMITS     count=%08x dropped=%08x\n",
+        gd5d4_g1_run,
+        gd5d4_g1_entry_ms,
+        gd5d4_g1_entry_gen,
+        gd5d4_g1_entry_gui,
+        gd5d4_g1_raw4a_pre_ms,
+        gd5d4_g1_raw4a_post_ms,
+        gd5d4_g1_raw4a_post_ms >= gd5d4_g1_raw4a_pre_ms
+            ? gd5d4_g1_raw4a_post_ms - gd5d4_g1_raw4a_pre_ms
+            : 0,
+        gd5d4_g1_gui4a_seen_ms,
+        gd5d4_g1_gs_gen_changed_ms,
+        gd5d4_g1_gs_busy_zero_ms,
+        gd5d4_g1_gs_handoff_ms,
+        gd5d4_g1_gs_gen_before,
+        gd5d4_g1_gs_gen_at_change,
+        gd5d4_g1_gs_busy_at_change,
+        gd5d4_g1_gs_gen_at_busy_zero,
+        gd5d4_g1_gs_gen_at_handoff,
+        gd5d4_g1_gs_busy_at_handoff,
+        gd5d4_g1_mode4a_ms,
+        gd5d4_g1_mode4a_gen,
+        gd5d4_g1_menu_shown_ms,
+        gd5d4_g1_menu_shown_gen,
+        gd5d4_g1_menu_active_ms,
+        gd5d4_g1_menu_active_gen,
+        gd5d4_g1_menu_generation,
+        gd5d4_g1_exit_ms,
+        gd5d4_g1_exit_gen,
+        dump_ms,
+        dump_gen,
+        gd5d4_g1_commit_count,
+        gd5d4_g1_commit_dropped
+    );
+
+    my_fprintf(
+        f,
+        "GHOST03 AB "
+        "seq_now=%08x "
+        "clear(seq=%08x disp=%08x vis=%08x) "
+        "begin(seq=%08x disp=%08x buf=%08x) "
+        "pre(seq=%08x disp=%08x back=%08x) "
+        "post(seq=%08x disp=%08x rc=%08x) "
+        "flags=%08x\n",
+        gd5d4_ghost03_present_seq_5d4,
+        gd5d4_ghost03_clear_seq_5d4,
+        gd5d4_ghost03_clear_disp_5d4,
+        gd5d4_ghost03_clear_vis_5d4,
+        gd5d4_ghost03_begin_seq_5d4,
+        gd5d4_ghost03_begin_disp_5d4,
+        gd5d4_ghost03_begin_buf_5d4,
+        gd5d4_ghost03_pre_seq_5d4,
+        gd5d4_ghost03_pre_disp_5d4,
+        gd5d4_ghost03_pre_back_5d4,
+        gd5d4_ghost03_post_seq_5d4,
+        gd5d4_ghost03_post_disp_5d4,
+        gd5d4_ghost03_post_rc_5d4,
+        gd5d4_ghost03_flags_5d4
+    );
+
+    my_fprintf(
+        f,
+        "GHOST04 ORIGIN "
+        "seq=%08x kind=%08x caller=%08x\n",
+        gd5d4_ghost04_seq_5d4,
+        gd5d4_ghost04_kind_5d4,
+        gd5d4_ghost04_caller_5d4
+    );
+
+
+    uint32_t count =
+        gd5d4_g1_commit_count;
+
+    if (count > GD5D4_G1_MAX_COMMITS)
+        count = GD5D4_G1_MAX_COMMITS;
+
+    uint32_t prev =
+        gd5d4_g1_entry_ms;
+
+    for (
+        uint32_t i = 0;
+        i < count;
+        i++
+    )
+    {
+        uint32_t t =
+            gd5d4_g1_commit_ms[i];
+
+        uint32_t gen =
+            gd5d4_g1_commit_gen[i];
+
+        my_fprintf(
+            f,
+            "C%02x ms=%08x d_entry=%08x d_prev=%08x gen=%08x\n",
+            i,
+            t,
+            t - gd5d4_g1_entry_ms,
+            t - prev,
+            gen
+        );
+
+        prev = t;
+    }
+
+    my_fprintf(
+        f,
+        "SLOTS mode4a=%08x menu_shown=%08x menu_active=%08x\n"
+        "ARMS count=%08x dropped=%08x\n",
+        gd5d4_g2_mode4a_slot,
+        gd5d4_g2_menu_shown_slot,
+        gd5d4_g2_menu_active_slot,
+        gd5d4_g2_arm_count,
+        gd5d4_g2_arm_dropped
+    );
+
+    uint32_t g2_count =
+        gd5d4_g2_arm_count;
+
+    if (g2_count > GD5D4_G2_MAX_ARMS)
+        g2_count = GD5D4_G2_MAX_ARMS;
+
+    for (
+        uint32_t i = 0;
+        i < g2_count;
+        i++
+    )
+    {
+        my_fprintf(
+            f,
+            "A%02x ms=%08x d_entry=%08x gen=%08x "
+            "before=%08x after=%08x result=%08x\n",
+            i,
+            gd5d4_g2_arm_ms[i],
+            gd5d4_g2_arm_ms[i] -
+                gd5d4_g1_entry_ms,
+            gd5d4_g2_arm_gen[i],
+            gd5d4_g2_arm_before[i],
+            gd5d4_g2_arm_after[i],
+            gd5d4_g2_arm_result[i]
+        );
+    }
+
+    my_fprintf(
+        f,
+        "G3 SERIAL enter=%08x lock=%08x render_ret=%08x "
+        "return=%08x rc=%08x\n",
+        gd5d4_g3_serial_enter_ms,
+        gd5d4_g3_serial_lock_ms,
+        gd5d4_g3_render_return_ms,
+        gd5d4_g3_serial_return_ms,
+        gd5d4_g3_serial_rc
+    );
+
+    my_fprintf(
+        f,
+        "G3 ZEBRA enter=%08x begin_done=%08x begin_rc=%08x "
+        "pre_exec=%08x post_exec=%08x exec_rc=%08x\n",
+        gd5d4_g3_zebra_enter_ms,
+        gd5d4_g3_begin_done_ms,
+        gd5d4_g3_begin_rc,
+        gd5d4_g3_before_execute_ms,
+        gd5d4_g3_after_execute_ms,
+        gd5d4_g3_execute_rc
+    );
+
+    my_fprintf(
+        f,
+        "G3 MENU wait=%08x lock=%08x publish_ret=%08x "
+        "unlock=%08x rc=%08x\n",
+        gd5d4_g3_menu_wait_ms,
+        gd5d4_g3_menu_lock_ms,
+        gd5d4_g3_menu_publish_return_ms,
+        gd5d4_g3_menu_unlock_ms,
+        gd5d4_g3_menu_publish_rc
+    );
+
+    my_fprintf(
+        f,
+        "G4 CALLS count=%08x dropped=%08x\n",
+        gd5d4_g4_count,
+        gd5d4_g4_dropped
+    );
+
+    uint32_t g4_count =
+        gd5d4_g4_count;
+
+    if (g4_count > GD5D4_G4_MAX_RENDER_CALLS)
+        g4_count =
+            GD5D4_G4_MAX_RENDER_CALLS;
+
+    for (
+        uint32_t i = 0;
+        i < g4_count;
+        i++
+    )
+    {
+        uint32_t enter =
+            gd5d4_g4_enter_ms[i];
+
+        uint32_t lock =
+            gd5d4_g4_lock_ms[i];
+
+        uint32_t render_ret =
+            gd5d4_g4_render_ret_ms[i];
+
+        uint32_t ret =
+            gd5d4_g4_return_ms[i];
+
+        my_fprintf(
+            f,
+            "R%02x "
+            "enter=%08x d_entry=%08x "
+            "lock=%08x wait=%08x "
+            "render_ret=%08x work=%08x "
+            "return=%08x total=%08x "
+            "gen=%08x gui=%08x shown=%08x active=%08x "
+            "rc=%08x\n",
+            i,
+            enter,
+            enter - gd5d4_g1_entry_ms,
+            lock,
+            lock ? lock - enter : 0xFFFFFFFF,
+            render_ret,
+            (render_ret && lock)
+                ? render_ret - lock
+                : 0xFFFFFFFF,
+            ret,
+            ret ? ret - enter : 0xFFFFFFFF,
+            gd5d4_g4_gen[i],
+            gd5d4_g4_gui[i],
+            gd5d4_g4_menu_shown[i],
+            gd5d4_g4_menu_active[i],
+            gd5d4_g4_rc[i]
+        );
+
+        my_fprintf(
+            f,
+            "P%02x "
+            "bd=%08x prep=%08x scan=%08x "
+            "x0=%08x x1=%08x "
+            "fc=%08x ref=%08x cell=%08x pair=%08x "
+            "ra=%08x rms=%08x\\n",
+            i,
+            gd5d4_g4_begin_done_ms[i],
+            gd5d4_g4_prep_done_ms[i],
+            gd5d4_g4_scan_done_ms[i],
+            gd5d4_g4_pre_exec_ms[i],
+            gd5d4_g4_post_exec_ms[i],
+            gd5d4_g4_full_clear[i],
+            gd5d4_g4_refined_cells[i],
+            gd5d4_g4_changed_cells[i],
+            gd5d4_g4_changed_pairs[i],
+            gd5d4_g4_rearm_calls[i],
+            gd5d4_g4_rearm_ms[i]
+        );
+    
+        my_fprintf(
+            f,
+            "D%02x "
+            "b0=%08x b1=%08x b2=%08x b3=%08x "
+            "b4=%08x b5=%08x b6=%08x b7=%08x "
+            "b8=%08x b9=%08x b10=%08x b11=%08x "
+            "b12=%08x b13=%08x b14=%08x b15=%08x "
+            "s0=%08x s1=%08x sx=%08x\\n",
+            i,
+            gd5d4_g4_scan_band_ms[i][0],
+            gd5d4_g4_scan_band_ms[i][1],
+            gd5d4_g4_scan_band_ms[i][2],
+            gd5d4_g4_scan_band_ms[i][3],
+            gd5d4_g4_scan_band_ms[i][4],
+            gd5d4_g4_scan_band_ms[i][5],
+            gd5d4_g4_scan_band_ms[i][6],
+            gd5d4_g4_scan_band_ms[i][7],
+            gd5d4_g4_scan_band_ms[i][8],
+            gd5d4_g4_scan_band_ms[i][9],
+            gd5d4_g4_scan_band_ms[i][10],
+            gd5d4_g4_scan_band_ms[i][11],
+            gd5d4_g4_scan_band_ms[i][12],
+            gd5d4_g4_scan_band_ms[i][13],
+            gd5d4_g4_scan_band_ms[i][14],
+            gd5d4_g4_scan_band_ms[i][15],
+            gd5d4_g4_sync0_ms[i],
+            gd5d4_g4_sync1_ms[i],
+            gd5d4_g4_ximr_ms[i]
+        );
+}
+
+    FIO_CloseFile(f);
+
+    gd5d4_g1_session = 0;
+
+#endif /* R54 G1-only exporter */
+}
+
+
+
+static inline int
+gd5d4_z31p_sem_valid(void)
+{
+    uint32_t sem =
+        (uint32_t)gd5d4_z31p_commit_sem;
+
+    return
+        sem != 0 &&
+        !(sem & 1);
+}
+
+
+static uint32_t
+gd5d4_z31p_commit_callback(uint32_t arg)
+{
+    (void)arg;
+
+    /*
+     * Single writer: Canon callback context.
+     * Worker is read-only.
+     */
+    gd5d4_z31p_commit_generation++;
+
+    /*
+     * GD-D6-ZEBRA31Y-G1-ENTRY-COMMIT-TIMELINE
+     *
+     * RAM only.
+     * No FIO, XIMR, allocation or menu work from this callback.
+     */
+    if (gd5d4_g1_commit_capture)
+    {
+        uint32_t i =
+            gd5d4_g1_commit_count;
+
+        if (i < GD5D4_G1_MAX_COMMITS)
+        {
+            gd5d4_g1_commit_ms[i] =
+                (uint32_t)get_ms_clock();
+
+            gd5d4_g1_commit_gen[i] =
+                gd5d4_z31p_commit_generation;
+
+            gd5d4_g1_commit_count =
+                i + 1;
+        }
+        else
+        {
+            gd5d4_g1_commit_dropped++;
+        }
+    }
+
+    /*
+     * DryOS give_semaphore() is explicitly documented
+     * as interrupt-context safe.
+     */
+    if (gd5d4_z31p_sem_valid())
+        give_semaphore(gd5d4_z31p_commit_sem);
+
+    /*
+     * FE1196F2 stores callback return value into +0x48.
+     * Zero retires this one-shot.
+     */
+    return 0;
+}
+
+
+static int
+gd5d4_z31p_arm_commit_callback(void)
+{
+    uint32_t base =
+        DISP_VRAM_STRUCT_PTR;
+
+    if (!base)
+        return 0;
+
+    volatile uint32_t *slot_cb =
+        (volatile uint32_t *)
+            (base + 0x48);
+
+    volatile uint32_t *slot_arg =
+        (volatile uint32_t *)
+            (base + 0x4C);
+
+    const uint32_t our_cb =
+        (uint32_t)
+            gd5d4_z31p_commit_callback;
+
+    /*
+     * G2:
+     * take timestamp outside the IRQ/FIQ critical section.
+     */
+    uint32_t g2_ms =
+        gd5d4_g1_commit_capture
+            ? (uint32_t)get_ms_clock()
+            : 0;
+
+    uint32_t old_irq =
+        cli();
+
+    uint32_t g2_before =
+        *slot_cb;
+
+    /*
+     * result:
+     *
+     *   1 = our callback was already installed
+     *   2 = empty slot; installed our callback now
+     *   3 = slot occupied by another callback
+     */
+    uint32_t g2_result = 3;
+
+    int armed = 0;
+
+    if (*slot_cb == our_cb)
+    {
+        armed = 1;
+        g2_result = 1;
+    }
+    else if (*slot_cb == 0)
+    {
+        *slot_arg = 0;
+        *slot_cb = our_cb;
+
+        armed = 1;
+        g2_result = 2;
+    }
+
+    uint32_t g2_after =
+        *slot_cb;
+
+    /*
+     * RAM-only transition trace.
+     */
+    if (gd5d4_g1_commit_capture)
+    {
+        uint32_t i =
+            gd5d4_g2_arm_count;
+
+        if (i < GD5D4_G2_MAX_ARMS)
+        {
+            gd5d4_g2_arm_ms[i] =
+                g2_ms;
+
+            gd5d4_g2_arm_gen[i] =
+                gd5d4_z31p_commit_generation;
+
+            gd5d4_g2_arm_before[i] =
+                g2_before;
+
+            gd5d4_g2_arm_after[i] =
+                g2_after;
+
+            gd5d4_g2_arm_result[i] =
+                g2_result;
+
+            gd5d4_g2_arm_count =
+                i + 1;
+        }
+        else
+        {
+            gd5d4_g2_arm_dropped++;
+        }
+    }
+
+    sei(old_irq);
+
+    return armed;
+}
+
+
+/*
+ * GD-D6-ZEBRA31Y-G6E-EARLY-ONESHOT-REARM
+ *
+ * G6D HW trace showed that the long first entry-bridge render
+ * prevents the worker from rearming Canon's one-shot until that
+ * render has completed.
+ *
+ * Rearm before rendering, but ONLY during the strict Z31Y entry
+ * bridge.
+ *
+ * Callback context remains state-only:
+ * generation++ and give_semaphore().
+ *
+ * If Canon owns +0x48, gd5d4_z31p_arm_commit_callback() simply
+ * refuses to replace it, preserving the existing safety rule.
+ */
+static const char
+gd5d4_z31y_g6e_build_marker[]
+__attribute__((used)) =
+    "Z31Y-G6E";
+
+
+/*
+ * GD-D6-ZEBRA31Y-G6F-OPPORTUNISTIC-REARM
+ *
+ * Return whether our callback is now installed/already installed.
+ * A Canon-owned slot still returns false and is never replaced.
+ */
+static inline int
+gd5d4_z31y_g6e_early_rearm(void)
+{
+    if (
+        !gd5d4_z31y_late_handoff_inhibit &&
+        gd5d4_z31y_transition_bridge_active &&
+        gd5d4_layer1_menu_entry_pending &&
+        !gd5d4_z31y_menu_active &&
+        test147_5d4_gdraw_active &&
+        (
+            CURRENT_GUI_MODE == 0 ||
+            CURRENT_GUI_MODE == 0x4A
+        )
+    )
+    {
+        return
+            gd5d4_z31p_arm_commit_callback();
+    }
+
+    return 0;
+}
+
+
+/*
+ * GD-D6-ZEBRA19-DIRTYRUN
+ *
+ * Store horizontal Zebra runs instead of every 4x2 block.
+ */
+#define GD5D4_Z19_MAX_RUNS 8192
+
+struct gd5d4_z19_run
+{
+    uint8_t y2;
+    uint8_t x0;
+    uint8_t x1;
+};
+
+#define GD5D4_Z29A_MASK_W 180
+#define GD5D4_Z29A_MASK_H 80
+
+struct gd5d4_z19_state
+{
+    uint32_t *dst;
+    struct gd5d4_z19_run runs[GD5D4_Z19_MAX_RUNS];
+    uint32_t count;
+    int full_clear;
+
+    /*
+     * GD-D6-ZEBRA29A-DELTA-CELL
+     *
+     * Exact Zebra classification already stored in THIS XIMR
+     * backbuffer:
+     *
+     *   0 = transparent
+     *   1 = overexposure / red
+     *   2 = underexposure / blue
+     *
+     * The state belongs to the physical backbuffer, not to the
+     * currently visible frame.
+     */
+    uint8_t delta_state
+        [GD5D4_Z29A_MASK_H]
+        [GD5D4_Z29A_MASK_W];
+
+    int delta_valid;
+
+    /*
+     * GD-D6-ZEBRA31S-READY-FULLFRAME-DELTA
+     *
+     * Exact ON/OFF state already represented in this XIMR surface.
+     * One byte per logical 4x2 cell.
+     */
+    uint8_t z31s_delta[240][180];
+    int z31s_delta_valid;
+
+    /*
+     * Z31Y-B:
+     * ML-menu generation currently represented by this
+     * dedicated XIMR surface.
+     */
+    uint32_t z31y_menu_generation;
+
+};
+
+static struct gd5d4_z19_state gd5d4_z19_a;
+static struct gd5d4_z19_state gd5d4_z19_b;
+static volatile int gd5d4_z19_reset = 1;
+
+
+/*
+ * GHOST09A:
+ * authoritative end of LV -> ML ENTRY.
+ *
+ * Called only after the real ML layer1 present succeeded.
+ * Preserve the Z29B invalidation that previously happened
+ * later from polling.
+ */
+void
+gd5d4_z31y_menu_entry_committed(void)
+{
+    if (!gd5d4_layer1_menu_entry_pending)
+        return;
+
+    gd5d4_z19_reset = 1;
+
+    gd5d4_layer1_menu_entry_pending = 0;
+    gd5d4_z31y_late_handoff_inhibit = 0;
+}
+
+
+/*
+ * GHOST09A:
+ * physical root DELETE starts ML -> LV EXIT.
+ *
+ * Do not start the alpha ramp yet: ML is still visible.
+ * Zebra starts at 25% only when menu visibility really drops.
+ */
+/* GHOST10Q: two bounded scalar snapshots, no new trace arrays.
+ * Stages1 handler arrival,2 reject ENTRY,3 reject EXIT,4 gates passed.
+ * Flags: bit0 LV,1 menu shown,2 menu active,3 entry pending,4 exit pending,
+ * 5 paused,6 display on,7 bridge,8 late inhibit,9 dedicated layer active.
+ * Worker flags bit0 owned,bit1 safe; ms is heartbeat, not task liveness proof.
+ * GUI input is sole writer. Sequence prevents dumping partial input records.
+ */
+struct gd5d4_g10q_snapshot
+{
+    uint32_t ms, stage, flags, gui, gui_state, worker_ms, worker_flags;
+    uint32_t gen, ready, active, job_ready;
+};
+static volatile struct gd5d4_g10q_snapshot gd5d4_g10q_last, gd5d4_g10q_rejected;
+static volatile uint32_t gd5d4_g10q_seq, gd5d4_g10q_rejects;
+static uint32_t gd5d4_g10q_dump_seq;
+static volatile uint32_t gd5d4_g10q_worker_ms, gd5d4_g10q_worker_flags;
+static const char gd5d4_g10q_marker[] __attribute__((used)) =
+    "GHOST10Q-DELETE-REJECTION-SNAPSHOT";
+void gd5d4_g10q_delete_snapshot(uint32_t stage)
+{
+    struct gd5d4_g10q_snapshot d;
+    d.ms = (uint32_t)get_ms_clock(); d.stage = stage;
+    d.flags = (lv_5d4 ? 1U : 0U) | (gui_menu_shown() ? 2U : 0U) |
+        (gd5d4_z31y_menu_active ? 4U : 0U) |
+        (gd5d4_layer1_menu_entry_pending ? 8U : 0U) |
+        (gd5d4_z31y_exit_pending ? 16U : 0U) | (lv_paused ? 32U : 0U) |
+        (DISPLAY_IS_ON ? 64U : 0U) |
+        (gd5d4_z31y_transition_bridge_active ? 128U : 0U) |
+        (gd5d4_z31y_late_handoff_inhibit ? 256U : 0U) |
+        (test147_5d4_gdraw_active ? 512U : 0U);
+    d.gui = CURRENT_GUI_MODE; d.gui_state = gui_state;
+    d.worker_ms = gd5d4_g10q_worker_ms;
+    d.worker_flags = gd5d4_g10q_worker_flags;
+    d.gen = gd5d4_z31p_commit_generation;
+    d.ready = DV_VRAM_READY; d.active = DV_VRAM_ACTIVE;
+    d.job_ready = job_state_ready_to_take_pic();
+    gd5d4_g10q_seq++;
+    gd5d4_g10q_last = d;
+    if (stage == 2U || stage == 3U)
+    {
+        gd5d4_g10q_rejected = d;
+        gd5d4_g10q_rejects++;
+    }
+    gd5d4_g10q_seq++;
+}
+static void gd5d4_g10q_dump_if_quiet(void)
+{
+    if (!GD5D4_G10R_DIAG_FIO) return;
+
+    uint32_t seq = gd5d4_g10q_seq;
+    if (!seq || (seq & 1U) || seq == gd5d4_g10q_dump_seq ||
+        (uint32_t)((uint32_t)get_ms_clock() - gd5d4_g10q_last.ms) < 3000U ||
+        !lv_5d4 || !DISPLAY_IS_ON || gui_menu_shown() ||
+        gd5d4_z31y_menu_active || gd5d4_z31y_exit_pending ||
+        CURRENT_GUI_MODE != 0 || gd5d4_g10m_window_active())
+        return;
+    struct gd5d4_g10q_snapshot last = gd5d4_g10q_last;
+    struct gd5d4_g10q_snapshot rejected = gd5d4_g10q_rejected;
+    uint32_t rejects = gd5d4_g10q_rejects;
+    if (seq != gd5d4_g10q_seq) return;
+    FILE *f = FIO_CreateFileOrAppend("ML/LOGS/Z31YG4.TXT");
+    if (!f) return;
+    my_fprintf(f, "GHOST10Q-DELETE-REJECTION-SNAPSHOT seq=%08x rejects=%08x dump_ms=%08x\n",
+        seq, rejects, (uint32_t)get_ms_clock());
+    for (unsigned i = 0; i < 2; i++)
+    {
+        struct gd5d4_g10q_snapshot *d = i ? &rejected : &last;
+        my_fprintf(f, "GHOST10Q kind=%08x ms=%08x stage=%08x flags=%08x gui=%08x state=%08x worker_ms=%08x worker_flags=%08x gen=%08x ready=%08x active=%08x job=%08x\n",
+            i, d->ms, d->stage, d->flags, d->gui, d->gui_state,
+            d->worker_ms, d->worker_flags, d->gen, d->ready, d->active, d->job_ready);
+    }
+    FIO_CloseFile(f);
+    gd5d4_g10q_dump_seq = seq;
+}
+
+static void
+gd5d4_g10c_write_exit_diag(const char *reason)
+{
+    if (!GD5D4_G10R_DIAG_FIO) return;
+
+    FILE *f =
+        FIO_CreateFileOrAppend(
+            "ML/LOGS/Z31YG4.TXT"
+        );
+
+    if (!f)
+        return;
+
+    uint32_t now =
+        (uint32_t)get_ms_clock();
+
+    my_fprintf(
+        f,
+        "GHOST10C %-14s "
+        "arm=%08x drop=%08x safe=%08x clear=%08x "
+        "zebra=%08x release=%08x blocked=%08x now=%08x "
+        "fade_rc=%08x pending=%08x step=%08x clearflag=%08x "
+        "alpha=%08x gui=%08x shown=%08x menuactive=%08x "
+        "entrypend=%08x layer1=%08x lv=%08x\\n",
+        reason,
+        gd5d4_g10c_exit_arm_ms,
+        gd5d4_g10c_menu_drop_ms,
+        gd5d4_g10c_safe_lv_ms,
+        gd5d4_g10c_clear_ms,
+        gd5d4_g10c_postexit_zebra_ms,
+        gd5d4_g10c_release_ms,
+        gd5d4_g10c_blocked_ms,
+        now,
+        (uint32_t)gd5d4_g10c_fade_rc,
+        (uint32_t)gd5d4_z31y_exit_pending,
+        (uint32_t)gd5d4_z31y_exit_fade_step,
+        (uint32_t)gd5d4_z31y_exit_buffers_cleared,
+        (uint32_t)gd5d4_fad05_alpha_scale_5d4,
+        (uint32_t)CURRENT_GUI_MODE,
+        (uint32_t)(gui_menu_shown() ? 1 : 0),
+        (uint32_t)gd5d4_z31y_menu_active,
+        (uint32_t)gd5d4_layer1_menu_entry_pending,
+        (uint32_t)test147_5d4_gdraw_active,
+        (uint32_t)(lv_5d4 ? 1 : 0)
+    );
+
+    my_fprintf(f,
+        "\nGHOST10F-LIVE-FRAME-EXIT-FADE arm=%08x attempts=%08x "
+        "request=%08x lock=%08x clear0=%08x clear1=%08x first25=%08x "
+        "a50_0=%08x a50_1=%08x a75_0=%08x a75_1=%08x "
+        "a100_0=%08x a100_1=%08x release=%08x rc=%08x\n",
+        gd5d4_g10c_exit_arm_ms, gd5d4_g10e_attempts,
+        gd5d4_g10e_phase[0], gd5d4_g10e_phase[1],
+        gd5d4_g10e_phase[2], gd5d4_g10e_phase[3], gd5d4_g10e_phase[4],
+        gd5d4_g10e_phase[5], gd5d4_g10e_phase[6],
+        gd5d4_g10e_phase[7], gd5d4_g10e_phase[8],
+        gd5d4_g10e_phase[9], gd5d4_g10e_phase[10],
+        gd5d4_g10c_release_ms, (uint32_t)gd5d4_g10c_fade_rc);
+    uint32_t g10g_n = gd5d4_g10g_count;
+    if (g10g_n > GD5D4_G10G_MAX)
+        g10g_n = GD5D4_G10G_MAX;
+    my_fprintf(f, "GHOST10Q-DELETE-REJECTION-SNAPSHOT arm=%08x count=%08x dropped=%08x\n",
+        gd5d4_g10c_exit_arm_ms, g10g_n, gd5d4_g10g_dropped);
+    for (uint32_t i = 0; i < g10g_n; i++)
+    {
+        volatile struct gd5d4_g10g_record *d = &gd5d4_g10g_rows[i];
+        my_fprintf(f,
+            "GHOST10G row=%08x step=%08x req=%08x lock=%08x src=%08x scan=%08x "
+            "x0=%08x x1=%08x rr=%08x ret=%08x r0=%08x a0=%08x g0=%08x "
+            "r1=%08x a1=%08x g1=%08x yuv=%08x rc=%08x\n",
+            i, d->step, d->request, d->lock, d->source, d->scan,
+            d->exec0, d->exec1, d->render_ret, d->ret,
+            d->ready0, d->active0, d->gen0,
+            d->ready1, d->active1, d->gen1, d->source_addr, d->rc);
+    }
+    my_fprintf(f, "GHOST10M post_start=%08x window_ms=%08x\n",
+        gd5d4_g10m_post_ms, GD5D4_G10M_WINDOW_MS);
+    my_fprintf(f, "GHOST10P active_ms=%08x sample_ms=%08x post_event_codes=13,22\n",
+        GD5D4_G10P_ACTIVE_MS, GD5D4_G10P_SAMPLE_MS);
+    uint32_t n = gd5d4_g10j_count;
+    if (n > GD5D4_G10J_MAX) n = GD5D4_G10J_MAX;
+    my_fprintf(f, "GHOST10J events=%08x dropped=%08x\n", n, gd5d4_g10j_dropped);
+    for (uint32_t i = 0; i < n; i++)
+    {
+        volatile struct gd5d4_g10j_event *e = &gd5d4_g10j_events[i];
+        my_fprintf(f, "GHOST10J event=%08x ms=%08x step=%08x code=%08x data=%08x\n",
+            i, e->ms, e->step, e->code, e->data);
+    }
+    FIO_CloseFile(f);
+}
+
+
+static void
+gd5d4_g10c_dump_exit_diag_if_complete(int safe_lv)
+{
+    if (
+        !safe_lv ||
+        !gd5d4_g10c_exit_arm_ms ||
+        gd5d4_z31y_exit_pending ||
+        !gd5d4_g10c_release_ms ||
+        gd5d4_g10c_complete_dumped
+    )
+        return;
+
+    gd5d4_g10c_complete_dumped = 1;
+
+    gd5d4_g10c_write_exit_diag(
+        "COMPLETE"
+    );
+}
+
+
+void
+gd5d4_g10c_dump_exit_diag_if_blocked(void)
+{
+    if (
+        !gd5d4_z31y_exit_pending ||
+        gd5d4_g10c_blocked_dumped
+    )
+        return;
+
+    uint32_t now =
+        (uint32_t)get_ms_clock();
+
+    /*
+     * Never perform FIO during the expected short fade/teardown.
+     *
+     * If ARM was somehow never recorded, dump immediately because
+     * that itself is an important inconsistent state.
+     */
+    if (
+        gd5d4_g10c_exit_arm_ms &&
+        (uint32_t)(
+            now - gd5d4_g10c_exit_arm_ms
+        ) < 300U
+    )
+        return;
+
+    gd5d4_g10c_blocked_ms = now;
+    gd5d4_g10c_blocked_dumped = 1;
+
+    gd5d4_g10c_write_exit_diag(
+        "BLOCKED_DELETE"
+    );
+}
+
+
+void
+gd5d4_z31y_menu_exit_arm(void)
+{
+    /* GRAPHS08: an explicit root CLOSE supersedes unfinished ENTRY.
+     * Caller is menu.c's physical root DELETE with menu_shown true.
+     * Retire it under the render lock before arming the EXIT transaction.
+     */
+    BMP_LOCK(
+        if (gui_menu_shown() && gd5d4_layer1_menu_entry_pending)
+        {
+            gd5d4_layer1_menu_entry_pending = 0;
+            gd5d4_z31y_late_handoff_inhibit = 0;
+            gd5d4_z31y_transition_bridge_active = 0;
+            gd5d4_z19_reset = 1;
+        }
+    )
+
+    if (gd5d4_z31y_exit_pending)
+        return;
+
+    gd5d4_g10c_exit_arm_ms =
+        (uint32_t)get_ms_clock();
+
+    for (unsigned i = 0; i < 11; i++)
+        gd5d4_g10e_phase[i] = 0;
+    gd5d4_g10e_attempts = 0;
+    gd5d4_g10m_post_ms = 0;
+    gd5d4_g10p_sample_ms = 0;
+    gd5d4_g10j_count = 0;
+    gd5d4_g10j_dropped = 0;
+    gd5d4_g10g_count = 0;
+    gd5d4_g10g_dropped = 0;
+    gd5d4_g10c_menu_drop_ms = 0;
+    gd5d4_g10c_safe_lv_ms = 0;
+    gd5d4_g10c_clear_ms = 0;
+    gd5d4_g10c_postexit_zebra_ms = 0;
+    gd5d4_g10c_release_ms = 0;
+    gd5d4_g10c_blocked_ms = 0;
+
+    gd5d4_g10c_fade_rc = 0x7fffffff;
+    gd5d4_g10c_complete_dumped = 0;
+    gd5d4_g10c_blocked_dumped = 0;
+
+    gd5d4_z31y_exit_pending = 1;
+    gd5d4_z31y_exit_fade_step = 0;
+    gd5d4_z31y_exit_buffers_cleared = 0;
+}
+
+
+/*
+ * Advance only after one successful Zebra XIMR execute.
+ *
+ * step 1 frame was 25%  -> next frame 50%
+ * step 2 frame was 50%  -> next frame 75%
+ * step 3 frame was 75%  -> next frame 100%
+ * step 4 frame was 100% -> EXIT transaction complete
+ */
+/*
+ * GHOST10F-LIVE-FRAME-EXIT-FADE
+ * Advance on successful freshly analysed/rendered frames, without sleeping
+ * or scaling the old surface. Invalid steps retain the GHOST10D latch.
+ */
+static const char gd5d4_g10f_build_marker[] __attribute__((used)) =
+    "GHOST10F-LIVE-FRAME-EXIT-FADE";
+/* GHOST10U: each successful freshly analysed execute advances one level.
+ * Invalid/mismatched states retain the single-flight latch. No sleeps or FIO.
+ * GRAPHS12: all four exit fade frames64/128/192/255 useREADY.
+ */
+static const char gd5d4_g11c_marker[] __attribute__((used)) =
+    "GHOST11C-DYNAMIC-FEATURE-EXIT";
+static const char gd5d4_g11b_marker[] __attribute__((used)) =
+    "GHOST11B-GRAPH-CADENCE-MENU";
+static const char gd5d4_g11a_marker[] __attribute__((used)) =
+    "GHOST11A-GLOBALDRAW-GRAPH-LIFECYCLE";
+static const char gd5d4_g10u_marker[] __attribute__((used)) =
+    "GHOST10U-FRESH-FRAME-EXIT-FADE";
+static void
+ gd5d4_z31y_exit_fade_presented(void)
+{
+    if (!gd5d4_z31y_exit_pending ||
+        !gd5d4_z31y_exit_buffers_cleared || gd5d4_z31y_menu_active)
+        return;
+    unsigned int step = gd5d4_z31y_exit_fade_step;
+    if (step < 1U || step > 4U) return;
+    unsigned int expected = step == 4U ? 255U : step * 64U;
+    if (gd5d4_fad05_alpha_scale_5d4 != expected) return;
+    gd5d4_g10c_fade_rc = 0;
+    if (step < 4U)
+    {
+        gd5d4_z31y_exit_fade_step = step + 1U;
+        gd5d4_fad05_alpha_scale_5d4 = step == 3U ? 255U : (step + 1U) * 64U;
+        return;
+    }
+    gd5d4_fad05_alpha_scale_5d4 = 255U;
+    gd5d4_z31y_exit_fade_step = 0;
+    gd5d4_z31y_exit_buffers_cleared = 0;
+    gd5d4_g10m_post_ms = (uint32_t)get_ms_clock();
+    gd5d4_z31y_exit_pending = 0;
+}
+
+static const char
+gd5d4_z21a_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA21A-COLORONLY-STORES";
+
+
+static const char
+gd5d4_z22a_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA22B-SPARSE-Y6";
+
+static const char
+gd5d4_z23a_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA23A-HOST-GUI-RELEASE";
+
+static const char
+gd5d4_z24a_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA24A-LUMA-RANGE-CAL";
+
+static const char
+gd5d4_z24b_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA24B-FAST-NONLV-RELEASE";
+
+static const char
+gd5d4_z24c_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA24C-FAST-LV-ARM";
+
+static const char
+gd5d4_z25a_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA25A-SEAMLESS-MENU-HANDOFF";
+
+static const char
+gd5d4_z25c_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA25C-GLOBALDRAW-REENABLE";
+
+
+static const char
+gd5d4_z25d_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA25D-REMOVE-STALE-LV-WARNING";
+
+
+static const char
+gd5d4_z25e_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA25E-5D4-DEPENDENCY";
+
+
+static const char
+gd5d4_z26b_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA26B-WHEEL1TO1";
+
+
+static const char
+gd5d4_z26e_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA26E-XIMR-REASSERT-CLEAR-BOTH";
+
+
+static const char
+gd5d4_z26f_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA26F-FULL-LAYER1-REASSERT";
+
+
+static const char
+gd5d4_z26v_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA26V-LUMA-THRESHOLD-UNIFY";
+
+
+static const char
+gd5d4_z26w_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA26W-100PCT-Y245";
+
+
+static const char
+gd5d4_z26x_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA26X-HIGHLIGHT-CURVE";
+
+
+static const char
+gd5d4_z26y_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA26Y-SUBMENU-CALIBRATED-Y";
+
+
+static const char
+gd5d4_z26y_r3_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA26Y-R3-MENU-VARARG-PAD";
+
+
+static const char
+gd5d4_z27b_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA27B-COMBINED-SPARSE-Y6";
+
+
+static const char
+gd5d4_z27d_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA27D-WAVEFORM-LIFECYCLE-GUARD";
+
+static const char
+gd5d4_z27e_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA27E-SMALL-WAVEFORM-SPLIT-CADENCE";
+
+static const char
+gd5d4_z27f_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA27F-LOWPRIO-WAVEFORM-CACHE";
+
+static const char
+gd5d4_z27g_r2_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA27G-R2-HISTOGRAM-SPLIT-CADENCE";
+
+static const char
+gd5d4_z27g_r3_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA27G-R3-HISTOGRAM-CONDITIONAL-CLEAR";
+
+static const char
+gd5d4_z27g_r4_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA27G-R4-HISTOGRAM-ANALYSIS-ONLY";
+
+static const char
+gd5d4_z27g_r5_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA27G-R5-HISTOGRAM-PRERENDER-TILE";
+
+static const char
+gd5d4_z27h_a_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA27H-A-COMBINED-GRAPH-CACHE";
+
+static const char
+gd5d4_z27i_a_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA27I-A-LARGE-WAVEFORM-FASTPATH";
+
+static const char
+gd5d4_z27j_a_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA27J-A-FULLSCREEN-XIMR";
+
+static const char
+gd5d4_z27k_a_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA27K-A-LARGE-HISTOGRAM";
+
+static const char
+gd5d4_z28b_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA28B-CLASSIC-DIAGONAL";
+
+static const char
+gd5d4_z28d_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA28D-CLASSIC-Y6-ANALYSIS";
+
+static const char
+gd5d4_z29a_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA29A-DELTA-CELL";
+
+static const char
+gd5d4_z29b_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA29B-DELTA-LIFECYCLE";
+
+static const char
+gd5d4_z29j_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA29J-MAP900-ALPHA60";
+
+static const char
+gd5d4_z29k_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA29K-SPARSE-DIAGONAL";
+
+static const char
+gd5d4_z29l_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA29L-ALPHA85";
+
+static const char
+gd5d4_z29m_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA29M-CONTINUOUS-FEATHER-ALPHA93";
+
+static const char
+gd5d4_z29n_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA29N-MID-SPACING-HYSTERESIS";
+
+
+static const char
+gd5d4_z29r_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA29R-BOTH-BLUE";
+
+
+static const char
+gd5d4_z29t_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA29T-ACTIVE-DIRECT";
+
+
+static const char
+gd5d4_z31a_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA31A-NATIVE-LUMA-PORT";
+
+
+static const char
+gd5d4_z31b_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA31B-LOW-LOAD-STRIP";
+
+
+static const char
+gd5d4_z31d_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA31D-VISIBLE-INPLACE";
+
+
+static const char
+gd5d4_z31e_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA31E-VISIBLE-EXECUTE-ONLY";
+
+
+static const char
+gd5d4_z31f_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA31F-WIDE-STRIP";
+
+
+static const char
+gd5d4_z31g_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA31G-R2-MAP900";
+
+
+static const char
+gd5d4_z31h_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA31H-READY-ACTIVE-DUAL";
+
+
+static const char
+gd5d4_z31i_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA31I-READY-ACTIVE-HIGHCONTRAST";
+
+
+static const char
+gd5d4_z26j_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA26J-CANON-OVERLAY-GATING";
+
+
+static const char
+gd5d4_z26k_build_marker[]
+__attribute__((unused)) /* FOCUS01: historical source-only marker. */ =
+    "GD-D6-ZEBRA26K-PROP-LV-OUTPUT-READ-FIX";
+
+
+
+
+
+static struct gd5d4_z19_state *
+gd5d4_z19_select(uint32_t *dst)
+{
+    if (gd5d4_z19_reset)
+    {
+        memset(&gd5d4_z19_a, 0, sizeof(gd5d4_z19_a));
+        memset(&gd5d4_z19_b, 0, sizeof(gd5d4_z19_b));
+
+        gd5d4_z19_a.full_clear = 1;
+        gd5d4_z19_b.full_clear = 1;
+
+        gd5d4_z19_reset = 0;
+    }
+
+    if (gd5d4_z19_a.dst == dst)
+        return &gd5d4_z19_a;
+
+    if (gd5d4_z19_b.dst == dst)
+        return &gd5d4_z19_b;
+
+    if (!gd5d4_z19_a.dst)
+    {
+        gd5d4_z19_a.dst = dst;
+        gd5d4_z19_a.full_clear = 1;
+        return &gd5d4_z19_a;
+    }
+
+    if (!gd5d4_z19_b.dst)
+    {
+        gd5d4_z19_b.dst = dst;
+        gd5d4_z19_b.full_clear = 1;
+        return &gd5d4_z19_b;
+    }
+
+    gd5d4_z19_reset = 1;
+    return gd5d4_z19_select(dst);
+}
+
+
+static void
+gd5d4_z19_add_run(
+    struct gd5d4_z19_state *st,
+    int y,
+    int x0,
+    int x1
+)
+{
+    if (!st || st->full_clear || x1 <= x0)
+        return;
+
+    if (st->count >= GD5D4_Z19_MAX_RUNS)
+    {
+        st->count = 0;
+        st->full_clear = 1;
+        return;
+    }
+
+    struct gd5d4_z19_run *r =
+        &st->runs[st->count++];
+
+    r->y2 = (uint8_t)(y >> 1);
+    r->x0 = (uint8_t)x0;
+    r->x1 = (uint8_t)x1;
+}
+
+
+
+/*
+ * GD-D6-GDCORE1
+ *
+ * Generic 5D4 indexed -> dedicated RGBA layer1 publisher.
+ *
+ * Caller owns BMP_LOCK and supplies ML's normal indexed
+ * 720x480 surface. Canon layer0 is never modified.
+ */
+static inline uint32_t gd5d4_graph_fade_rgba(uint32_t px)
+{
+    unsigned int scale = gd5d4_fad05_alpha_scale_5d4;
+    if (scale >= 255U) return px;
+    return (px & 0x00ffffffU) | ((((px >> 24) * scale + 127U) / 255U) << 24);
+}
+static int gd5d4_graph_entry_allowed(void)
+{
+    return !gd5d4_z31y_late_handoff_inhibit &&
+        (gd5d4_z31y_transition_bridge_active || gd5d4_g10t_entry_render);
+}
+
+static int
+gd5d4_publish_indexed_layer1_locked(uint8_t *src)
+{
+    if (!src)
+        return -1;
+
+    if (gd5d4_layer1_menu_entry_pending && !gd5d4_graph_entry_allowed())
+        return -20;
+
+    uint32_t *dst = 0;
+    uint32_t pitch = 0;
+    uint32_t ox = 0;
+    uint32_t oy = 0;
+
+    int rc =
+        test149_5d4_gdraw_begin_rgba(
+            &dst,
+            &pitch,
+            &ox,
+            &oy
+        );
+
+    if (rc != 0 || !dst)
+        return rc ? rc : -1;
+
+    for (uint32_t y = 0; y < 480; y++)
+    {
+        uint8_t *in =
+            src + BM(0, y);
+
+        uint32_t *out =
+            dst + (oy + y) * pitch + ox;
+
+        for (uint32_t x = 0; x < 720; x++)
+            out[x] = gd5d4_graph_fade_rgba(indexed2rgb(in[x]));
+    }
+
+    /*
+     * DELETE may arrive while the frame is being converted.
+     * Never commit a late Global Draw frame after ownership has
+     * synchronously moved to the ML-menu lifecycle.
+     */
+    if (gd5d4_layer1_menu_entry_pending && !gd5d4_graph_entry_allowed())
+        return -20;
+
+    return test149_5d4_gdraw_present_rgba();
+}
+
+
+/*
+ * Current GDCORE1 renderer.
+ *
+ * Histogram remains the only enabled real Global Draw feature.
+ * Rendering policy and 10 Hz task timing are intentionally
+ * unchanged from hardware-validated HIST3G.
+ */
+/*
+ * GD-D6-ZEBRA1-LUMA
+ *
+ * 5D4-safe Zebra renderer for GDCORE1.
+ *
+ * Reads Canon YUV using the existing BM->LV mapping, but writes
+ * only into the isolated ML indexed framebuffer supplied by the
+ * GDCORE renderer.
+ *
+ * Deliberately does NOT use:
+ * - bmp_vram_real()
+ * - bvram_mirror
+ * - DIGIC_ZEBRA_REGISTER
+ * - legacy draw_zebras()/draw_zebra_and_focus()
+ *
+ * First hardware test supports Luma Zebra only.
+ */
+#ifdef FEATURE_ZEBRA
+/*
+ * GD-D6-ZEBRA29J-MAP900-ALPHA60
+ *
+ * Correct per-pixel UYVY luminance selection.
+ */
+static inline int
+gd5d4_z29j_luma_at(
+    const uint32_t *row,
+    int lv_x
+)
+{
+    const uint32_t uyvy =
+        row[lv_x >> 1];
+
+    return
+        (uyvy >> ((lv_x & 1) ? 24 : 8)) &
+        0xFF;
+}
+
+
+/*
+ * Z29J diagnostic Zebra opacity.
+ *
+ * indexed2rgb() returns RGBA with A=0xFF.
+ * Preserve RGB and use approximately 93% source alpha.
+ */
+#define GD5D4_Z29J_ZEBRA_ALPHA 0xED
+
+static inline uint32_t
+gd5d4_z29j_apply_alpha(uint32_t rgba)
+{
+    return
+        (rgba & 0x00FFFFFF) |
+        ((uint32_t)GD5D4_Z29J_ZEBRA_ALPHA << 24);
+}
+
+
+static void
+gd5d4_draw_zebra_luma_locked(uint8_t *dst)
+{
+    if (!dst)
+        return;
+
+    if (!zebra_draw)
+        return;
+
+    if (zebra_colorspace != 0)
+        return;
+
+    if (!lv_luma_is_accurate())
+        return;
+
+    if (!(zebra_rec || NOT_RECORDING))
+        return;
+
+    struct vram_info *lv_info = get_yuv422_vram();
+
+    if (!lv_info || !lv_info->vram)
+        return;
+
+    uint8_t *lvram = lv_info->vram;
+
+    const int zlh =
+        gd5d4_zebra_luma_hi_from_percent(
+            zebra_level_hi
+        );
+
+    const int zll =
+        gd5d4_zebra_luma_lo_from_percent(
+            zebra_level_lo
+        );
+
+    /*
+     * Keep the first test independent from legacy `lv`-based
+     * get_y_skip_offset_for_overlays().
+     *
+     * Use the complete logical ML overlay area.
+     */
+    /*
+     * GD-D6-ZEBRA28B-CLASSIC-DIAGONAL
+     *
+     * Restore the classic Magic Lantern Zebra density.
+     *
+     * zebra_color_word_row() supplies the native four-row diagonal
+     * phase:
+     *
+     *   row 0: CC..
+     *   row 1: .CC.
+     *   row 2: ..CC
+     *   row 3: C..C
+     *
+     * Process every 2-row pair exactly like the legacy Luma Zebra.
+     * Threshold mapping, YUV mapping and publisher are unchanged.
+     */
+    for (int y = os.y0;
+         y < os.y_max - 1;
+         y += 2)
+    {
+        const uint32_t gd5d4_z_over0 =
+            zebra_color_word_row(COLOR_RED, y);
+
+        const uint32_t gd5d4_z_under0 =
+            zebra_color_word_row(COLOR_BLUE, y);
+
+        const uint32_t gd5d4_z_over1 =
+            zebra_color_word_row(COLOR_RED, y + 1);
+
+        const uint32_t gd5d4_z_under1 =
+            zebra_color_word_row(COLOR_BLUE, y + 1);
+
+        uint32_t *v_row =
+            (uint32_t *)(lvram + BM2LV_R(y));
+
+        uint32_t *b_row =
+            (uint32_t *)(dst + BM_R(y));
+
+        uint32_t *b_row2 =
+            (uint32_t *)(dst + BM_R(y + 1));
+
+        for (int x = os.x0;
+             x < os.x_max;
+             x += 4)
+        {
+            /*
+             * GD-D6-ZEBRA2-MAP920:
+             * TEST122 observed a 928-pixel row pitch, but the
+             * active image was suspected to be about 920 pixels.
+             *
+             * Probe horizontal active width locally without
+             * changing the global BM2LV mapping.
+             */
+            const int gd5d4_lv_x =
+                (x * 900) / 720;
+
+            const int Y =
+                gd5d4_z29j_luma_at(
+                    v_row,
+                    gd5d4_lv_x
+                );
+
+            uint32_t c1 = 0;
+            uint32_t c2 = 0;
+
+            if (zebra_level_hi <= 100 &&
+                unlikely(Y > zlh))
+            {
+                c1 = gd5d4_z_over0;
+                c2 = gd5d4_z_over1;
+            }
+            else if (zebra_level_lo > 0 &&
+                     unlikely(Y < zll))
+            {
+                c1 = gd5d4_z_under0;
+                c2 = gd5d4_z_under1;
+            }
+
+            b_row[x >> 2] = c1;
+            b_row2[x >> 2] = c2;
+        }
+    }
+}
+#endif
+
+
+#ifdef FEATURE_WAVEFORM
+/*
+ * Z27E direct-RGBA Small Waveform compositor.
+ *
+ * Geometry matches the hardware-tested Z27D Small Waveform:
+ * x=360, y=80, logical source 180x120, displayed height 54.
+ */
+static void
+gd5d4_clear_small_waveform_rgba_region(
+    uint32_t *dst,
+    uint32_t pitch,
+    uint32_t ox,
+    uint32_t oy
+)
+{
+    if (!dst)
+        return;
+
+    const int x0 = 359;
+    const int y0 = 79;
+    const int w = 182;
+    const int h = 56;
+
+    for (int y = 0; y < h; y++)
+    {
+        memset(
+            dst + (oy + y0 + y) * pitch + ox + x0,
+            0,
+            w * sizeof(uint32_t)
+        );
+    }
+}
+
+
+/* WAVEFORM03: one palette for all Waveform sizes, under BMP_LOCK. */
+static uint32_t gd5d4_waveform_rgba_lut[256];
+static int gd5d4_waveform_rgba_ready;
+static void gd5d4_waveform_palette_init(void)
+{
+    if (gd5d4_waveform_rgba_ready) return;
+    for (int i = 0; i < 256; i++) gd5d4_waveform_rgba_lut[i] = indexed2rgb(i);
+    gd5d4_waveform_rgba_ready = 1;
+}
+
+static void
+gd5d4_draw_small_waveform_rgba_cached(
+    uint32_t *dst,
+    uint32_t pitch,
+    uint32_t ox,
+    uint32_t oy
+)
+{
+    if (!dst)
+        return;
+
+    if (!waveform_draw || waveform_size != 0)
+        return;
+
+    int cache_index =
+        gd5d4_waveform_cache_index;
+
+    if (cache_index < 0 || !gd5d4_waveform_cache)
+        return;
+
+    const uint8_t *wf =
+        gd5d4_waveform_cache[cache_index];
+
+    /*
+     * Convert indexed ML palette entries once.
+     * This avoids thousands of indexed2rgb() calls per Zebra frame.
+     */
+    gd5d4_waveform_palette_init();
+
+
+    const int x_origin = 360;
+    const int y_origin = 80;
+    const int height = 54;
+
+    /*
+     * Reproduce waveform_draw_image() for WAVEFORM_FACTOR == 1.
+     * The cached analysis changes at low cadence; composition onto
+     * the current Zebra frame is cheap and READY-driven.
+     */
+    for (int y = WAVEFORM_HEIGHT - 1; y >= 0; y--)
+    {
+        int y_bmp =
+            y_origin +
+            y * height / WAVEFORM_HEIGHT;
+
+        if (y_bmp < 0 || y_bmp >= 480)
+            continue;
+
+        /* GRAPHS09: descending y overwrites earlier rows mapped to the
+         * same output line. Render only the final owner, pixel-identically.
+         */
+        if (y > 0 && (y - 1) * height / WAVEFORM_HEIGHT ==
+            y * height / WAVEFORM_HEIGHT)
+            continue;
+
+        uint32_t *out =
+            dst +
+            (oy + y_bmp) * pitch +
+            ox +
+            x_origin;
+
+        for (int x = 0; x < WAVEFORM_WIDTH; x++)
+        {
+            uint32_t count =
+                wf[
+                    x +
+                    (WAVEFORM_HEIGHT - y - 1) *
+                    WAVEFORM_WIDTH
+                ];
+
+            /*
+             * Keep the same small-Waveform scaling behavior
+             * as the legacy renderer.
+             */
+            if (height < WAVEFORM_HEIGHT)
+                count += count;
+
+            count = (count * 42) >> 7;
+
+            int pal;
+
+            if (count > 42 - 5)
+            {
+                pal = COLOR_RED;
+            }
+            else if (count > 0)
+            {
+                pal = count + 38 + 5;
+            }
+            else if (y == (WAVEFORM_HEIGHT * 1) >> 2)
+            {
+                pal = COLOR_BLUE;
+            }
+            else if (y == (WAVEFORM_HEIGHT * 2) >> 2)
+            {
+                pal = 0xE;
+            }
+            else if (y == (WAVEFORM_HEIGHT * 3) >> 2)
+            {
+                pal = COLOR_BLUE;
+            }
+            else
+            {
+                pal = waveform_bg;
+            }
+
+            out[x] =
+                gd5d4_graph_fade_rgba(gd5d4_waveform_rgba_lut[pal & 0xFF]);
+        }
+    }
+
+    /*
+     * Border corresponding to bmp_draw_rect(60,...).
+     */
+    const uint32_t border =
+        gd5d4_graph_fade_rgba(gd5d4_waveform_rgba_lut[60]);
+
+    const int bx0 = x_origin - 1;
+    const int by0 = y_origin - 1;
+    const int bx1 = x_origin + WAVEFORM_WIDTH;
+    const int by1 = y_origin + height;
+
+    uint32_t *top =
+        dst + (oy + by0) * pitch + ox;
+
+    uint32_t *bottom =
+        dst + (oy + by1) * pitch + ox;
+
+    for (int x = bx0; x <= bx1; x++)
+    {
+        top[x] = border;
+        bottom[x] = border;
+    }
+
+    for (int y = by0; y <= by1; y++)
+    {
+        uint32_t *row =
+            dst + (oy + y) * pitch + ox;
+
+        row[bx0] = border;
+        row[bx1] = border;
+    }
+}
+
+
+/*
+ * GD-D6-ZEBRA27I-A-LARGE-WAVEFORM-FASTPATH
+ *
+ * Large Waveform uses the same 180x120 low-priority analysis cache
+ * as Small, but reproduces the legacy factor=2 presentation:
+ *
+ *   width  = 180 * 2 = 360
+ *   height = 120 * 2 = 240
+ *
+ * On the 5D4 3:2 logical overlay this corresponds to the legacy
+ * placement near the right side at x=356, y=100.
+ *
+ * This first candidate intentionally performs the RGBA expansion
+ * in the READY path so hardware can tell us whether pre-rendering
+ * is actually necessary.
+ */
+static void
+gd5d4_draw_large_waveform_rgba_cached(
+    uint32_t *dst,
+    uint32_t pitch,
+    uint32_t ox,
+    uint32_t oy
+)
+{
+    if (!dst)
+        return;
+
+    if (!waveform_draw || waveform_size != 1)
+        return;
+
+    int cache_index =
+        gd5d4_waveform_cache_index;
+
+    if (cache_index < 0 || !gd5d4_waveform_cache)
+        return;
+
+    const uint8_t *wf =
+        gd5d4_waveform_cache[cache_index];
+
+    gd5d4_waveform_palette_init();
+
+
+    const int factor = 2;
+    const int width =
+        WAVEFORM_WIDTH * factor;
+    const int height =
+        WAVEFORM_HEIGHT * factor;
+
+    const int x_origin =
+        os.x_max - width - 4;
+
+    const int y_origin =
+        os.y0 + 100;
+
+    for (int y = WAVEFORM_HEIGHT - 1; y >= 0; y--)
+    {
+        const int src_row = WAVEFORM_HEIGHT - y - 1;
+        const int y_bmp = y_origin + y * factor;
+        if (y_bmp < 0 || y_bmp + factor > 480) continue;
+        uint32_t *out = dst + (oy + y_bmp) * pitch + ox + x_origin;
+        for (int x = 0; x < WAVEFORM_WIDTH; x++)
+        {
+                uint32_t count =
+                    wf[
+                        x +
+                        src_row * WAVEFORM_WIDTH
+                    ];
+
+                count =
+                    (count * 42) >> 7;
+
+                int pal;
+
+                if (count > 42 - 5)
+                {
+                    pal = COLOR_RED;
+                }
+                else if (count > 0)
+                {
+                    pal = count + 38 + 5;
+                }
+                else if (
+                    y ==
+                    (WAVEFORM_HEIGHT * 1) >> 2
+                )
+                {
+                    pal = COLOR_BLUE;
+                }
+                else if (
+                    y ==
+                    (WAVEFORM_HEIGHT * 2) >> 2
+                )
+                {
+                    pal = 0xE;
+                }
+                else if (
+                    y ==
+                    (WAVEFORM_HEIGHT * 3) >> 2
+                )
+                {
+                    pal = COLOR_BLUE;
+                }
+                else
+                {
+                    pal = waveform_bg;
+                }
+
+            uint32_t px = gd5d4_graph_fade_rgba(gd5d4_waveform_rgba_lut[pal & 0xFF]);
+            for (int kx = 0; kx < factor; kx++) out[x * factor + kx] = px;
+        }
+        for (int ky = 1; ky < factor; ky++)
+            memcpy(out + ky * pitch, out, width * sizeof(uint32_t));
+    }
+
+    const uint32_t border =
+        gd5d4_graph_fade_rgba(gd5d4_waveform_rgba_lut[60]);
+
+    const int bx0 = x_origin - 1;
+    const int by0 = y_origin - 1;
+    const int bx1 = x_origin + width;
+    const int by1 = y_origin + height;
+
+    uint32_t *top =
+        dst + (oy + by0) * pitch + ox;
+
+    uint32_t *bottom =
+        dst + (oy + by1) * pitch + ox;
+
+    for (int x = bx0; x <= bx1; x++)
+    {
+        top[x] = border;
+        bottom[x] = border;
+    }
+
+    for (int y = by0; y <= by1; y++)
+    {
+        uint32_t *row =
+            dst + (oy + y) * pitch + ox;
+
+        row[bx0] = border;
+        row[bx1] = border;
+    }
+}
+#endif
+
+
+#ifdef FEATURE_HISTOGRAM
+
+static int
+gd5d4_hist_rgb_color(
+    int y,
+    int sizeR,
+    int sizeG,
+    int sizeB
+)
+{
+    switch (
+        (y > sizeR ? 0 : 1) |
+        (y > sizeG ? 0 : 2) |
+        (y > sizeB ? 0 : 4)
+    )
+    {
+        case 0: return COLOR_ALMOST_BLACK;
+        case 1: return COLOR_RED;
+        case 2: return COLOR_GREEN2;
+        case 4: return COLOR_LIGHT_BLUE;
+        case 3: return COLOR_YELLOW;
+        case 6: return COLOR_CYAN;
+        case 5: return COLOR_MAGENTA;
+        case 7: return COLOR_WHITE;
+    }
+
+    return 0;
+}
+
+
+static void
+gd5d4_clear_histogram_rgba_region(
+    uint32_t *dst,
+    uint32_t pitch,
+    uint32_t ox,
+    uint32_t oy
+)
+{
+    if (!dst)
+        return;
+
+    /*
+     * GD-D6-ZEBRA27G-R3-HISTOGRAM-CONDITIONAL-CLEAR
+     *
+     * Do not clear the Histogram rectangle on every READY-driven
+     * Zebra frame while Histogram is disabled.
+     *
+     * If a cached Histogram existed previously, clear the region
+     * exactly once and invalidate the cache so stale graph pixels
+     * cannot survive an ON -> OFF transition.
+     */
+    if (hist_draw)
+        return;
+
+    if (gd5d4_histogram_cache_index < 0)
+        return;
+
+    gd5d4_histogram_cache_index = -1;
+
+    const int w =
+        HIST_WIDTH + 2;
+
+    const int h =
+        hist_height + 2;
+
+    /*
+     * Small / standard dedicated location.
+     */
+    const int x0_small = 559;
+    const int y0_small = 79;
+
+    /*
+     * Large-Waveform legacy-compatible Histogram location.
+     */
+    const int hist_x_large =
+        os.x_max -
+        HIST_WIDTH -
+        2;
+
+    const int hist_y_large =
+        os.y_max -
+        (lv ? os.off_169 + 10 : 0) -
+        hist_height -
+        1;
+
+    const int x0_large =
+        hist_x_large - 1;
+
+    const int y0_large =
+        hist_y_large - 1;
+
+    for (int y = 0; y < h; y++)
+    {
+        memset(
+            dst +
+                (oy + y0_small + y) *
+                    pitch +
+                ox +
+                x0_small,
+            0,
+            w * sizeof(uint32_t)
+        );
+
+        memset(
+            dst +
+                (oy + y0_large + y) *
+                    pitch +
+                ox +
+                x0_large,
+            0,
+            w * sizeof(uint32_t)
+        );
+    }
+}
+
+
+static void
+gd5d4_draw_histogram_rgba_cached(
+    uint32_t *dst,
+    uint32_t pitch,
+    uint32_t ox,
+    uint32_t oy
+)
+{
+    if (!dst)
+        return;
+
+    if (!hist_draw || waveform_draw)
+        return;
+
+    if (hist_type >= 2)
+        return;
+
+    int ci = gd5d4_histogram_cache_index;
+
+    if (ci < 0)
+        return;
+
+    const struct Histogram *h =
+        &gd5d4_histogram_cache[ci];
+
+    if (h->is_raw)
+        return;
+
+    uint32_t hmax = h->max ? h->max : 1;
+    uint32_t log_max = log_length(hmax);
+
+    if (!log_max)
+        log_max = 1;
+
+    static uint32_t rgba_lut[256];
+    static int rgba_lut_ready = 0;
+
+    if (!rgba_lut_ready)
+    {
+        for (int i = 0; i < 256; i++)
+            rgba_lut[i] = indexed2rgb(i);
+
+        rgba_lut_ready = 1;
+    }
+
+    const int x_origin = 560;
+    const int y_origin = 80;
+
+    for (int x = 0; x < HIST_WIDTH; x++)
+    {
+        uint32_t size =
+            hist_log
+                ? log_length(h->hist[x]) *
+                    hist_height / log_max
+                : h->hist[x] *
+                    hist_height / hmax;
+
+        uint32_t sizeR =
+            hist_log
+                ? log_length(h->hist_r[x]) *
+                    hist_height / log_max
+                : h->hist_r[x] *
+                    hist_height / hmax;
+
+        uint32_t sizeG =
+            hist_log
+                ? log_length(h->hist_g[x]) *
+                    hist_height / log_max
+                : h->hist_g[x] *
+                    hist_height / hmax;
+
+        uint32_t sizeB =
+            hist_log
+                ? log_length(h->hist_b[x]) *
+                    hist_height / log_max
+                : h->hist_b[x] *
+                    hist_height / hmax;
+
+        for (int row = 0; row < hist_height; row++)
+        {
+            int level = hist_height - row;
+            int pal;
+
+            if (h->is_rgb)
+            {
+                pal =
+                    gd5d4_hist_rgb_color(
+                        level,
+                        sizeR,
+                        sizeG,
+                        sizeB
+                    );
+            }
+            else
+            {
+                if (level > (int)size)
+                {
+                    pal = COLOR_BG;
+                }
+                else
+                {
+#ifdef FEATURE_FALSE_COLOR
+                    pal =
+                        falsecolor_fordraw(
+                            ((x << 8) / HIST_WIDTH) &
+                            0xFF
+                        );
+#else
+                    pal = COLOR_WHITE;
+#endif
+                }
+            }
+
+            dst[
+                (oy + y_origin + row) * pitch +
+                ox +
+                x_origin +
+                x
+            ] = rgba_lut[pal & 0xFF];
+        }
+    }
+
+    const uint32_t border =
+        rgba_lut[60];
+
+    const int bx0 = x_origin - 1;
+    const int by0 = y_origin - 1;
+    const int bx1 = x_origin + HIST_WIDTH;
+    const int by1 = y_origin + hist_height;
+
+    uint32_t *top =
+        dst + (oy + by0) * pitch + ox;
+
+    uint32_t *bottom =
+        dst + (oy + by1) * pitch + ox;
+
+    for (int x = bx0; x <= bx1; x++)
+    {
+        top[x] = border;
+        bottom[x] = border;
+    }
+
+    for (int y = by0; y <= by1; y++)
+    {
+        uint32_t *row =
+            dst + (oy + y) * pitch + ox;
+
+        row[bx0] = border;
+        row[bx1] = border;
+    }
+}
+
+
+static void
+gd5d4_copy_histogram_rgba_cached(
+    uint32_t *dst,
+    uint32_t pitch,
+    uint32_t ox,
+    uint32_t oy
+)
+{
+    if (!dst)
+        return;
+
+    if (!hist_draw)
+        return;
+
+    if (hist_type >= 2)
+        return;
+
+    int ci =
+        gd5d4_histogram_cache_index;
+
+    if (ci < 0 || !gd5d4_histogram_rgba_cache)
+        return;
+
+    const uint32_t *tile =
+        gd5d4_histogram_rgba_cache[ci];
+
+    int x0 = 559;
+    int y0 = 79;
+
+#ifdef FEATURE_WAVEFORM
+    if (
+        waveform_draw &&
+        waveform_size == 1
+    )
+    {
+        const int hist_x =
+            os.x_max -
+            HIST_WIDTH -
+            2;
+
+        const int hist_y =
+            os.y_max -
+            (lv ? os.off_169 + 10 : 0) -
+            hist_height -
+            1;
+
+        /*
+         * Tile includes the one-pixel border.
+         */
+        x0 = hist_x - 1;
+        y0 = hist_y - 1;
+    }
+#endif
+
+    /*
+     * No Histogram math in the READY path.
+     * Just 56 short row copies (~29 KiB total).
+     */
+    for (int y = 0; y < GD5D4_HIST_TILE_H; y++)
+    {
+        uint32_t *out = dst + (oy + y0 + y) * pitch + ox + x0;
+        const uint32_t *in = tile + y * GD5D4_HIST_TILE_W;
+        if (gd5d4_fad05_alpha_scale_5d4 == 255U)
+            memcpy(out, in, GD5D4_HIST_TILE_W * sizeof(uint32_t));
+        else
+            for (unsigned x = 0; x < GD5D4_HIST_TILE_W; x++)
+                out[x] = gd5d4_graph_fade_rgba(in[x]);
+    }
+}
+#endif
+
+
+/*
+ * GD-D6-ZEBRA5-DIRECT-RGBA
+ *
+ * Fast 5D4 Luma Zebra path.
+ *
+ * Unlike Histogram/Waveform, Zebra does not build the complete
+ * indexed 720x480 surface and then convert every pixel to RGBA.
+ *
+ * begin_rgba() already gives us a transparent layer1 frame.
+ * Draw only Zebra pixels directly into that RGBA surface.
+ */
+#ifdef FEATURE_ZEBRA
+
+/*
+ * GD-D6-ZEBRA29A-DELTA-CELL
+ *
+ * Write the exact six-row classic ML Zebra pattern into one 4x6
+ * display cell. Passing color=0 erases only the pixels which can
+ * belong to this pattern.
+ */
+static inline void
+gd5d4_z29a_write_classic6(
+    uint32_t *out[6],
+    int x,
+    int y,
+    uint32_t color
+)
+{
+    /*
+     * GD-D6-ZEBRA29N-MID-SPACING-HYSTERESIS
+     *
+     * Continuous 45-degree Zebra bands.
+     *
+     *   band width : 2 pixels
+     *   period     : 6 pixels
+     *   clear gap  : 4 pixels
+     *
+     * Absolute x/y phase keeps each diagonal continuous across
+     * 4x6 DELTA-CELL boundaries.
+     */
+    for (int yy = 0; yy < 6; yy++)
+    {
+        uint32_t *row = out[yy];
+
+        for (int xx = 0; xx < 4; xx++)
+        {
+            const int phase =
+                (
+                    x + xx +
+                    1024 -
+                    (y + yy)
+                ) % 6;
+
+            if (phase < 2)
+                row[x + xx] = color;
+        }
+    }
+}
+
+
+
+/*
+ * GD-D6-ZEBRA29M-CONTINUOUS-FEATHER-ALPHA93
+ *
+ * Four-level threshold feather.
+ */
+static inline uint8_t
+gd5d4_z29m_level_from_distance(int d)
+{
+    if (d <= 2)
+        return 1;
+
+    if (d <= 4)
+        return 2;
+
+    if (d <= 6)
+        return 3;
+
+    return 4;
+}
+
+
+static inline uint8_t
+gd5d4_z29m_classify_y(
+    int Y,
+    int zlh,
+    int zll
+)
+{
+    if (
+        zebra_level_hi <= 100 &&
+        unlikely(Y > zlh)
+    )
+    {
+        return
+            gd5d4_z29m_level_from_distance(
+                Y - zlh
+            );
+    }
+
+    if (
+        zebra_level_lo > 0 &&
+        unlikely(Y < zll)
+    )
+    {
+        return
+            (uint8_t)(
+                4 +
+                gd5d4_z29m_level_from_distance(
+                    zll - Y
+                )
+            );
+    }
+
+    return 0;
+}
+
+
+/*
+ * Z29N temporal hysteresis for DELTA-CELL.
+ *
+ * old_level:
+ *   0 = transparent
+ *   1..4 = previous feather level
+ *
+ * This deliberately uses the existing delta_state byte instead of
+ * introducing another per-cell history buffer.
+ */
+static inline uint8_t
+gd5d4_z29n_level_hysteresis(
+    int distance,
+    uint8_t old_level
+)
+{
+    uint8_t raw = 0;
+
+    if (distance > 0)
+        raw =
+            gd5d4_z29m_level_from_distance(
+                distance
+            );
+
+    if (old_level == 0)
+        return raw;
+
+    /*
+     * ON/OFF dead-band:
+     *
+     * once level 1 is active, allow Y to fall to one code value
+     * below the nominal threshold before removing Zebra.
+     */
+    if (old_level == 1)
+    {
+        if (distance < -1)
+            return 0;
+
+        if (distance <= 3)
+            return 1;
+
+        return raw;
+    }
+
+    /*
+     * 30 <-> 50% boundary.
+     * Raw transition is between distance 2 and 3.
+     */
+    if (old_level == 2)
+    {
+        if (distance <= 1)
+            return raw;
+
+        if (distance <= 5)
+            return 2;
+
+        return raw;
+    }
+
+    /*
+     * 50 <-> 70% boundary.
+     * Raw transition is between distance 4 and 5.
+     */
+    if (old_level == 3)
+    {
+        if (distance <= 3)
+            return raw;
+
+        if (distance <= 7)
+            return 3;
+
+        return raw;
+    }
+
+    /*
+     * 70 <-> 93% boundary.
+     * Raw transition is between distance 6 and 7.
+     */
+    if (old_level == 4)
+    {
+        if (distance <= 5)
+            return raw;
+
+        return 4;
+    }
+
+    return raw;
+}
+
+
+static inline uint8_t
+gd5d4_z29n_classify_y(
+    int Y,
+    int zlh,
+    int zll,
+    uint8_t old_state
+)
+{
+    /*
+     * OVEREXPOSURE:
+     * states 1..4
+     */
+    if (zebra_level_hi <= 100)
+    {
+        const uint8_t old_over =
+            old_state >= 1 &&
+            old_state <= 4
+                ? old_state
+                : 0;
+
+        const int d =
+            Y - zlh;
+
+        if (d > 0 || old_over)
+        {
+            const uint8_t level =
+                gd5d4_z29n_level_hysteresis(
+                    d,
+                    old_over
+                );
+
+            if (level)
+                return level;
+        }
+    }
+
+    /*
+     * UNDEREXPOSURE:
+     * states 5..8
+     */
+    if (zebra_level_lo > 0)
+    {
+        const uint8_t old_under =
+            old_state >= 5 &&
+            old_state <= 8
+                ? old_state - 4
+                : 0;
+
+        const int d =
+            zll - Y;
+
+        if (d > 0 || old_under)
+        {
+            const uint8_t level =
+                gd5d4_z29n_level_hysteresis(
+                    d,
+                    old_under
+                );
+
+            if (level)
+                return
+                    (uint8_t)(4 + level);
+        }
+    }
+
+    return 0;
+}
+
+
+
+static inline uint8_t
+gd5d4_z29m_alpha_from_level(uint8_t level)
+{
+    switch (level)
+    {
+        case 1:
+            return 0x4D;   /* ~30% */
+
+        case 2:
+            return 0x80;   /* ~50% */
+
+        case 3:
+            return 0xB3;   /* ~70% */
+
+        default:
+            return 0xED;   /* ~93% */
+    }
+}
+
+
+static inline uint32_t
+gd5d4_z29m_color_for_state(
+    uint8_t state,
+    uint32_t red,
+    uint32_t blue
+)
+{
+    if (!state)
+        return 0;
+
+    const int under =
+        state > 4;
+
+    const uint8_t level =
+        under
+            ? state - 4
+            : state;
+
+    const uint32_t rgb =
+        under
+            ? blue
+            : red;
+
+    const uint8_t alpha =
+        gd5d4_z29m_alpha_from_level(level);
+
+    return
+        (rgb & 0x00FFFFFF) |
+        ((uint32_t)alpha << 24);
+}
+
+
+/*
+ * GD-D6-ZEBRA31A-NATIVE-LUMA-PORT
+ *
+ * RGBA equivalent of the ordinary ML
+ * zebra_color_word_row() geometry.
+ */
+static inline void
+gd5d4_z31a_write_native_row(
+    uint32_t *row,
+    int x,
+    int y,
+    uint32_t color
+)
+{
+    switch (y & 3)
+    {
+        case 0:
+            row[x + 0] = color;
+            row[x + 1] = color;
+            break;
+
+        case 1:
+            row[x + 1] = color;
+            row[x + 2] = color;
+            break;
+
+        case 2:
+            row[x + 2] = color;
+            row[x + 3] = color;
+            break;
+
+        default:
+            row[x + 3] = color;
+            row[x + 0] = color;
+            break;
+    }
+}
+
+
+
+/*
+ * GD-D6-ZEBRA31Y-G6J1-ACTIVE-FULLFRAME-SNAPSHOT
+ *
+ * G6J1:
+ *
+ * G6F keeps the last Zebra layer visible during LV -> ML menu
+ * transition, while LiveView underneath may continue moving.
+ *
+ * During a pan this creates the visible relative displacement.
+ *
+ * Freeze one COMPLETE visual frame instead:
+ *
+ *     displayed LiveView (DV_VRAM_ACTIVE)
+ *       + current Canon GUI layer0
+ *       + exact currently-visible G6F Zebra
+ *
+ * into opaque dedicated layer1.
+ *
+ * NO fake menu.
+ * NO UILOCK.
+ * NO wheel/input routing changes.
+ * F2 unchanged.
+ */
+volatile int
+gd5d4_g6j1_snapshot_active = 0;
+
+
+static inline uint32_t
+gd5d4_g6j1_flatten_rgba(
+    uint32_t bg,
+    uint32_t fg
+)
+{
+    const uint32_t a =
+        fg >> 24;
+
+    if (a == 0)
+        return bg;
+
+    if (a >= 255)
+    {
+        return
+            0xFF000000U |
+            (fg & 0x00FFFFFFU);
+    }
+
+    const uint32_t ia =
+        255U - a;
+
+    const uint32_t br =
+        (bg >> 16) & 0xFFU;
+
+    const uint32_t bgc =
+        (bg >> 8) & 0xFFU;
+
+    const uint32_t bb =
+        bg & 0xFFU;
+
+    const uint32_t fr =
+        (fg >> 16) & 0xFFU;
+
+    const uint32_t fgc =
+        (fg >> 8) & 0xFFU;
+
+    const uint32_t fb =
+        fg & 0xFFU;
+
+    const uint32_t r =
+        (fr * a + br * ia + 127U) / 255U;
+
+    const uint32_t g =
+        (fgc * a + bgc * ia + 127U) / 255U;
+
+    const uint32_t b =
+        (fb * a + bb * ia + 127U) / 255U;
+
+    return
+        0xFF000000U |
+        (r << 16) |
+        (g << 8) |
+        b;
+}
+
+
+/*
+ * Retire the frozen snapshot immediately before the real
+ * TESTLV6 menu publisher replaces it.
+ *
+ * No XimrExe here.
+ * The real menu publisher performs the next display commit.
+ */
+void
+gd5d4_g6j1_retire_snapshot(void)
+{
+    if (!gd5d4_g6j1_snapshot_active)
+        return;
+
+    uint32_t *dst = 0;
+    uint32_t pitch = 0;
+    uint32_t ox = 0;
+    uint32_t oy = 0;
+
+    int rc =
+        test31d_5d4_gdraw_begin_visible_rgba(
+            &dst,
+            &pitch,
+            &ox,
+            &oy
+        );
+
+    if (rc == 0 && dst)
+    {
+        for (uint32_t y = 0; y < 480; y++)
+        {
+            memset(
+                dst +
+                    (oy + y) * pitch +
+                    ox,
+                0,
+                720U * sizeof(uint32_t)
+            );
+        }
+    }
+
+    gd5d4_g6j1_snapshot_active = 0;
+}
+
+
+/*
+ * Caller holds BMP_LOCK.
+ */
+
+/*
+ * GD-D6-ZEBRA31Y-G6J2A-EARLY-YUV-FREEZE
+ *
+ * Hardware research candidate.
+ *
+ * Goal:
+ *
+ *   DELETE
+ *     -> stop Zebra publication
+ *     -> very quickly duplicate currently displayed ACTIVE YUV
+ *     -> redirect DV_VRAM_ACTIVE to that frozen copy
+ *     -> build existing G6J1 full RGBA composite
+ *        while background is already static
+ *     -> restore Canon YUV ownership
+ *     -> continue existing 0x4A / ML menu lifecycle
+ *
+ * Current 5D4 YUV geometry:
+ *
+ *     physical pitch = 928 * 2 bytes
+ *     height         = 600
+ *     bytes          = 1,113,600
+ *
+ * Buffer is allocated once during ordinary Zebra operation,
+ * never at DELETE time.
+ *
+ * This is intentionally independent from
+ * CONFIG_CAN_REDIRECT_DISPLAY_BUFFER_EASILY, which is not enabled
+ * on the current 5D4 build.
+ */
+
+#define GD5D4_G6J2_YUV_PITCH   (928U * 2U)
+#define GD5D4_G6J2_YUV_HEIGHT  600U
+#define GD5D4_G6J2_YUV_BYTES   \
+    (GD5D4_G6J2_YUV_PITCH * GD5D4_G6J2_YUV_HEIGHT)
+
+static uint8_t *
+gd5d4_g6j2_yuv_raw = 0;
+
+static uint8_t *
+gd5d4_g6j2_yuv_draw = 0;
+
+static volatile int
+gd5d4_g6j2_yuv_alloc_attempted = 0;
+
+static volatile int
+gd5d4_g6j2_yuv_freeze_active = 0;
+
+static volatile uint32_t
+gd5d4_g6j2_saved_active = 0;
+
+
+/*
+ * Allocate once outside the DELETE critical path.
+ *
+ * Same general policy as the dedicated 5D4 RGBA backend:
+ * allocate persistent display memory once and retain it.
+ */
+static int
+gd5d4_g6j2_prepare_yuv_buffer(void)
+{
+    if (gd5d4_g6j2_yuv_draw)
+        return 0;
+
+    if (gd5d4_g6j2_yuv_alloc_attempted)
+        return -910;
+
+    gd5d4_g6j2_yuv_alloc_attempted = 1;
+
+    gd5d4_g6j2_yuv_raw =
+        malloc(
+            GD5D4_G6J2_YUV_BYTES +
+            0x100
+        );
+
+    if (!gd5d4_g6j2_yuv_raw)
+        return -911;
+
+    gd5d4_g6j2_yuv_draw =
+        (uint8_t *)
+        (
+            (
+                (uintptr_t)
+                    gd5d4_g6j2_yuv_raw +
+                0xFFU
+            ) &
+            ~((uintptr_t)0xFFU)
+        );
+
+    memset(
+        gd5d4_g6j2_yuv_draw,
+        0,
+        GD5D4_G6J2_YUV_BYTES
+    );
+
+    sync_caches();
+
+    return 0;
+}
+
+
+/*
+ * Start YUV freeze.
+ *
+ * IMPORTANT:
+ * this function does NOT wait for another frame.
+ *
+ * It copies the ACTIVE buffer that is on screen when DELETE is
+ * handled, publishes the copy through DV_VRAM_ACTIVE and returns.
+ */
+/*
+ * GD-D6-ZEBRA31Y-G6J2B-EARLY-ACTIVE-PIN
+ *
+ * G6J2A copied ~1.1 MB before redirecting the display and HW
+ * proved that this still allowed visible Zebra/background
+ * separation before the freeze.
+ *
+ * G6J2B performs NO COPY in the critical DELETE path.
+ *
+ * Capture the address of the frame that is on screen right now
+ * and pin pActive to that exact Canon buffer.
+ *
+ * This should take only a few CPU instructions.
+ */
+int
+gd5d4_g6j2_yuv_freeze_begin(void)
+{
+    if (
+        !lv_5d4 ||
+        !DISPLAY_IS_ON ||
+        CURRENT_GUI_MODE != 0 ||
+        gd5d4_g6j2_yuv_freeze_active
+    )
+    {
+        return -920;
+    }
+
+    uint32_t active =
+        DV_VRAM_ACTIVE;
+
+    if (
+        !active ||
+        active == 0x01000000
+    )
+    {
+        return -922;
+    }
+
+    gd5d4_g6j2_saved_active =
+        active;
+
+    gd5d4_g6j2_yuv_freeze_active =
+        1;
+
+    /*
+     * Intentionally write back the exact address already being
+     * displayed.
+     *
+     * Subsequent keepalive calls prevent Canon's normal ACTIVE
+     * rotation from becoming visible during the short transition.
+     */
+    DV_VRAM_ACTIVE =
+        gd5d4_g6j2_saved_active;
+
+    return 0;
+}
+
+
+/*
+ * Canon may rewrite pActive at frame boundaries.
+ *
+ * Reassert our frozen pointer during G6J1 construction.
+ * This write is cheap and bounded to the short transition window.
+ */
+static inline void
+gd5d4_g6j2_yuv_freeze_keepalive(void)
+{
+    if (
+        gd5d4_g6j2_yuv_freeze_active &&
+        gd5d4_g6j2_saved_active
+    )
+    {
+        DV_VRAM_ACTIVE =
+            gd5d4_g6j2_saved_active;
+    }
+}
+
+
+/*
+ * Relinquish YUV ownership.
+ *
+ * Prefer Canon READY if it is valid and different from our
+ * private freeze buffer. Otherwise restore the ACTIVE address
+ * saved before redirect.
+ */
+void
+gd5d4_g6j2_yuv_freeze_end(void)
+{
+    if (!gd5d4_g6j2_yuv_freeze_active)
+        return;
+
+    uint32_t resume =
+        DV_VRAM_READY;
+
+    if (
+        !resume ||
+        resume == 0x01000000
+    )
+    {
+        resume =
+            gd5d4_g6j2_saved_active;
+    }
+
+    /*
+     * Drop software ownership before returning Canon's current
+     * READY frame to display.
+     */
+    gd5d4_g6j2_yuv_freeze_active =
+        0;
+
+    if (
+        resume &&
+        resume != 0x01000000
+    )
+    {
+        DV_VRAM_ACTIVE =
+            resume;
+    }
+
+    gd5d4_g6j2_saved_active =
+        0;
+}
+
+
+int
+gd5d4_g6j1_present_snapshot(void)
+{
+    if (
+        !lv_5d4 ||
+        !DISPLAY_IS_ON ||
+        CURRENT_GUI_MODE != 0 ||
+        !test147_5d4_gdraw_active
+    )
+    {
+        return -900;
+    }
+
+    /*
+     * Refresh BM -> LV geometry.
+     */
+    struct vram_info *lv_info =
+        get_yuv422_vram();
+
+    const uint32_t active_addr =
+        DV_VRAM_ACTIVE;
+
+    if (!lv_info || !active_addr)
+        return -901;
+
+    /*
+     * ACTIVE is intentional:
+     * this is the LiveView frame actually displayed underneath
+     * the Zebra when DELETE is pressed.
+     */
+    uint8_t *lvram =
+        (uint8_t *)CACHEABLE(active_addr);
+
+
+    /*
+     * Exact Zebra surface currently visible to the user.
+     */
+    uint32_t *zebra_src = 0;
+    uint32_t zebra_pitch = 0;
+    uint32_t zebra_ox = 0;
+    uint32_t zebra_oy = 0;
+
+    int rc =
+        test31d_5d4_gdraw_begin_visible_rgba(
+            &zebra_src,
+            &zebra_pitch,
+            &zebra_ox,
+            &zebra_oy
+        );
+
+    if (rc != 0 || !zebra_src)
+        return rc ? rc : -902;
+
+
+    /*
+     * Reacquire current Canon GUI layer0.
+     *
+     * Same geometry convention already used by the existing
+     * hardware-tested 5D4 curtain code:
+     *
+     *     960x540 -> visible 720x480 at +120,+30
+     */
+    uint8_t *canon_buf =
+        rgb_vram_preinit();
+
+    struct MARV *canon =
+        rgb_vram_info;
+
+    const uint32_t *canon_src = 0;
+
+    uint32_t canon_w = 0;
+    uint32_t canon_h = 0;
+    uint32_t canon_ox = 0;
+    uint32_t canon_oy = 0;
+
+    if (
+        canon_buf &&
+        canon &&
+        canon->bitmap_data &&
+        canon->width &&
+        canon->height
+    )
+    {
+        canon_w = canon->width;
+        canon_h = canon->height;
+
+        canon_ox =
+            canon_w >= 960 ? 120U : 0U;
+
+        canon_oy =
+            canon_h >= 540 ? 30U : 0U;
+
+        if (
+            canon_w >= canon_ox + 720U &&
+            canon_h >= canon_oy + 480U
+        )
+        {
+            canon_src =
+                (const uint32_t *)
+                    canon->bitmap_data;
+        }
+    }
+
+
+    /*
+     * Acquire inactive dedicated layer1 surface.
+     *
+     * noclear is intentional: every output pixel is overwritten.
+     */
+    uint32_t *dst = 0;
+    uint32_t pitch = 0;
+    uint32_t ox = 0;
+    uint32_t oy = 0;
+
+    rc =
+        test162_5d4_gdraw_begin_rgba_noclear(
+            &dst,
+            &pitch,
+            &ox,
+            &oy
+        );
+
+    if (rc != 0 || !dst)
+        return rc ? rc : -903;
+
+    if (dst == zebra_src)
+        return -904;
+
+
+    /*
+     * Build opaque 720x480 snapshot.
+     *
+     * Current hardware-tuned G6F mapping is MAP900.
+     *
+     * One RGB conversion is used for each UYVY pixel pair.
+     * This is a short transition curtain, not the realtime Zebra
+     * renderer; minimizing DELETE latency is preferred here.
+     */
+    for (int y = 0; y < 480; y++)
+    {
+        /*
+         * G6J2A:
+         * Canon may refresh pActive asynchronously.
+         * Keep the YUV curtain asserted while G6J1 performs the
+         * expensive RGB/alpha construction.
+         */
+        gd5d4_g6j2_yuv_freeze_keepalive();
+
+        uint32_t *vrow =
+            (uint32_t *)
+                (lvram + BM2LV_R(y));
+
+        uint32_t *out =
+            dst +
+            (oy + (uint32_t)y) *
+                pitch +
+            ox;
+
+        const uint32_t *zrow =
+            zebra_src +
+            (zebra_oy + (uint32_t)y) *
+                zebra_pitch +
+            zebra_ox;
+
+        const uint32_t *crow = 0;
+
+        if (canon_src)
+        {
+            crow =
+                canon_src +
+                (canon_oy + (uint32_t)y) *
+                    canon_w +
+                canon_ox;
+        }
+
+        for (int x = 0; x < 720; x += 2)
+        {
+            const int lv_x =
+                (x * 900) / 720;
+
+            const uint32_t uyvy =
+                vrow[lv_x >> 1];
+
+            int Y;
+            int R;
+            int G;
+            int B;
+
+            COMPUTE_UYVY2YRGB(
+                uyvy,
+                Y,
+                R,
+                G,
+                B
+            );
+
+            (void)Y;
+
+            const uint32_t base =
+                0xFF000000U |
+                (((uint32_t)R & 0xFFU) << 16) |
+                (((uint32_t)G & 0xFFU) << 8) |
+                ((uint32_t)B & 0xFFU);
+
+            for (int dx = 0; dx < 2; dx++)
+            {
+                const int px =
+                    x + dx;
+
+                uint32_t composite =
+                    base;
+
+                if (crow)
+                {
+                    composite =
+                        gd5d4_g6j1_flatten_rgba(
+                            composite,
+                            crow[px]
+                        );
+                }
+
+                composite =
+                    gd5d4_g6j1_flatten_rgba(
+                        composite,
+                        zrow[px]
+                    );
+
+                out[px] =
+                    composite;
+            }
+        }
+    }
+
+
+    rc =
+        test149_5d4_gdraw_present_rgba();
+
+    if (rc == 0)
+        gd5d4_g6j1_snapshot_active = 1;
+
+    return rc;
+}
+
+
+#define GD5D4_G12C_MAX 128U
+struct gd5d4_g12c_row {
+    uint32_t start, begin, clear, raster, end;
+    uint32_t source, ready_end, active_end, gen_start, gen_end;
+    uint32_t wf0, wf1, exec0, config;
+    int rc;
+};
+static struct gd5d4_g12c_row *gd5d4_g12c_rows;
+static unsigned gd5d4_g12c_count;
+static int gd5d4_g12c_armed;
+static void gd5d4_g12c_store(const struct gd5d4_g12c_row *row)
+{
+    if (!gd5d4_g12c_armed || !gd5d4_g12c_rows || gd5d4_g12c_count >= GD5D4_G12C_MAX) return;
+    gd5d4_g12c_rows[gd5d4_g12c_count++] = *row;
+    if (gd5d4_g12c_count == GD5D4_G12C_MAX) gd5d4_g12c_armed = 0;
+}
+
+static int
+gd5d4_render_zebra_luma_rgba_locked(void)
+{
+    gd5d4_g10j_stamp(13, 0);
+
+    /*
+     * G6J2B:
+     * no private YUV copy is required in the critical path.
+     * The displayed Canon ACTIVE buffer itself is pinned.
+     */
+
+
+    /*
+     * G6J1:
+     * frozen full visual frame owns layer1 until real ML menu
+     * publication begins.
+     */
+    if (gd5d4_g6j1_snapshot_active)
+        return -34;
+
+    if (
+        gd5d4_g3_trace_active() &&
+        !gd5d4_g3_zebra_enter_ms
+    )
+    {
+        gd5d4_g3_zebra_enter_ms =
+            (uint32_t)get_ms_clock();
+    }
+
+    if (
+        gd5d4_layer1_menu_entry_pending &&
+        (
+            gd5d4_z31y_late_handoff_inhibit ||
+            (!gd5d4_z31y_transition_bridge_active && !gd5d4_g10t_entry_render)
+        )
+    )
+        return -20;
+
+    /*
+     * GHOST10A-DETERMINISTIC-EXIT-FADE
+     *
+     * First post-ML Zebra frame:
+     *
+     *   1. Canon is back in ordinary LV (GUI mode 0);
+     *   2. make BOTH dedicated RGBA buffers transparent;
+     *   3. invalidate logical delta state;
+     *   4. build a completely fresh visible Zebra frame at 25%.
+     *
+     * This removes the old overexposure-edge ghosts before the
+     * fade-in becomes visible.
+     *
+     * Caller already owns BMP_LOCK.
+     */
+    uint32_t *dst = 0;
+    uint32_t pitch = 0;
+    uint32_t ox = 0;
+    uint32_t oy = 0;
+
+    /* GRAPHS14: bounded manual RAM capture; caller owns BMP_LOCK.
+     * First16 completed frames, then transition frames only.
+     * No allocation or file I/O here; early-return attempts are omitted.
+     */
+    const int phase_capture = 0 && gd5d4_g12c_armed &&
+        (gd5d4_g12c_count < 16U || gd5d4_fad05_alpha_scale_5d4 < 255U ||
+         gd5d4_z31y_exit_pending || gd5d4_g11i_info_render);
+    struct gd5d4_g12c_row phase = {0};
+    if (phase_capture) {
+        phase.start = get_ms_clock();
+        phase.gen_start = gd5d4_z31p_commit_generation;
+        phase.config = (gd5d4_fad05_alpha_scale_5d4 & 255U) |
+            ((waveform_draw ? waveform_size + 1U : 0U) << 8) |
+            (hist_draw << 10) | (gd5d4_z31y_exit_pending << 11) |
+            (gd5d4_layer1_menu_entry_pending << 12) |
+            (gd5d4_g11i_info_render << 13) | (zebra_draw << 15);
+    }
+    gd5d4_g10j_stamp(16, 0);
+    int rc =
+        test31d_5d4_gdraw_begin_visible_rgba(
+            &dst,
+            &pitch,
+            &ox,
+            &oy
+        );
+    gd5d4_g10j_stamp(17, (uint32_t)rc);
+    if (phase_capture) phase.begin = get_ms_clock();
+
+    if (
+        gd5d4_g3_trace_active() &&
+        !gd5d4_g3_begin_done_ms
+    )
+    {
+        gd5d4_g3_begin_done_ms =
+            (uint32_t)get_ms_clock();
+
+        gd5d4_g3_begin_rc =
+            (uint32_t)rc;
+    }
+
+    if (rc != 0 || !dst)
+        return rc ? rc : -1;
+    if (!zebra_draw)
+    {
+        for (unsigned y = 0; y < 480U; y++)
+            memset(dst + (oy + y) * pitch + ox, 0, 720U * sizeof(uint32_t));
+        gd5d4_z19_reset = 1;
+    }
+
+
+    gd5d4_g4_phase_stamp(
+        gd5d4_g4_begin_done_ms
+    );
+
+    /*
+     * GD-D6-ZEBRA31E-VISIBLE-EXECUTE-ONLY
+     *
+     * Diagnostic purpose:
+     * drastically reduce CPU analysis/render workload while keeping
+     * the exact same YUV source and XIMR publication path.
+     *
+     * Active diagnostic band:
+     *
+     *     y = 216 .. 263
+     *
+     * 160 / 480 rows = 33% of the normal vertical workload.
+     */
+    /*
+     * GD-D6-ZEBRA31R-READY-FULLFRAME-COMMIT
+     *
+     * Keep Z31Q timing/source/render semantics unchanged,
+     * but remove the 160-row diagnostic restriction.
+     */
+    const int strip_y0 = os.y0;
+    const int strip_y1 = os.y_max;
+
+    /*
+     * Reuse the existing per-XIMR-buffer identity state only to
+     * guarantee that each dedicated backbuffer receives one complete
+     * cleanup before we begin strip-only updates.
+     *
+     * No DELTA Zebra state/classification is used.
+     */
+    gd5d4_g10j_stamp(18, 0);
+    struct gd5d4_z19_state *z19 =
+        gd5d4_z19_select(dst);
+    gd5d4_g10j_stamp(19, 0);
+
+    const int z31y_menu_live =
+        gd5d4_z31y_menu_active &&
+        gui_menu_shown();
+
+    const uint32_t z31y_menu_generation =
+        gd5d4_z31y_menu_generation;
+
+    /*
+     * TESTLV6 already supplied a clean menu-only RGBA frame.
+     *
+     * Start Zebra logical state from OFF, without clearing
+     * that menu frame.
+     */
+    if (
+        z31y_menu_live &&
+        z19->z31y_menu_generation !=
+            z31y_menu_generation
+    )
+    {
+        memset(
+            z19->z31s_delta,
+            0,
+            sizeof(z19->z31s_delta)
+        );
+
+        z19->z31s_delta_valid = 1;
+        z19->full_clear = 0;
+        z19->count = 0;
+
+        z19->z31y_menu_generation =
+            z31y_menu_generation;
+    }
+
+    if (
+        z31y_menu_live &&
+        (
+            z19->full_clear ||
+            !z19->z31s_delta_valid
+        )
+    )
+    {
+        memset(
+            z19->z31s_delta,
+            0,
+            sizeof(z19->z31s_delta)
+        );
+
+        z19->z31s_delta_valid = 1;
+        z19->full_clear = 0;
+        z19->count = 0;
+
+        z19->z31y_menu_generation =
+            z31y_menu_generation;
+    }
+
+    /*
+     * Menu closed: return to ordinary Z31X clean state.
+     */
+    if (
+        !z31y_menu_live &&
+        z19->z31y_menu_generation != 0
+    )
+    {
+        z19->z31y_menu_generation = 0;
+        z19->z31s_delta_valid = 0;
+        z19->full_clear = 1;
+    }
+
+    /*
+     * GD-D6-ZEBRA31S-READY-FULLFRAME-DELTA
+     *
+     * Full framebuffer clear only on ownership/surface invalidation.
+     *
+     * Do NOT clear 720x480 RGBA on every commit.
+     * Steady-state cells remain in place and only changed cells
+     * are rewritten below.
+     */
+    gd5d4_g10j_stamp(20, (uint32_t)z19->full_clear);
+    if (
+        !z31y_menu_live &&
+        (
+            z19->full_clear ||
+            !z19->z31s_delta_valid
+        )
+    )
+    {
+        uint32_t g4_i =
+            gd5d4_g4_active_index;
+
+        if (g4_i < GD5D4_G4_MAX_RENDER_CALLS)
+            gd5d4_g4_full_clear[g4_i] = 1;
+
+        for (uint32_t cy = 0; cy < 480; cy++)
+        {
+            memset(
+                dst + (oy + cy) * pitch + ox,
+                0,
+                720 * sizeof(uint32_t)
+            );
+        }
+
+        memset(
+            z19->z31s_delta,
+            0,
+            sizeof(z19->z31s_delta)
+        );
+
+        z19->z31s_delta_valid = 1;
+        z19->full_clear = 0;
+        z19->count = 0;
+    }
+
+
+    if (phase_capture) phase.clear = get_ms_clock();
+    gd5d4_g10j_stamp(21, 0);
+    gd5d4_g4_phase_stamp(
+        gd5d4_g4_prep_done_ms
+    );
+
+    /*
+     * GD-D6-ZEBRA31V-ADAPTIVE-EDGE-Y2
+     *
+     * Hardware checkpoint Z31U established that:
+     *
+     *   READY + commit-driven wake + Y6 (~14,400 samples/frame)
+     *
+     * gives near-zero perceived motion lag.
+     *
+     * Keep that coarse analysis budget.
+     *
+     * Refine only a 4x6 cell whose coarse state differs from
+     * the next 4x6 cell vertically.  In that case only, read
+     * y+2 and y+4 to resolve the threshold boundary at Y2
+     * granularity.
+     *
+     * Normal flat regions:
+     *     1 Y read per 4x6 cell.
+     *
+     * Vertical threshold transition:
+     *     3 Y reads for that 4x6 cell.
+     *
+     * Presentation remains classic ML diagonal Zebra.
+     */
+    if (
+        zebra_draw &&
+        zebra_colorspace == 0 &&
+        lv_luma_is_accurate() &&
+        (zebra_rec || NOT_RECORDING)
+    )
+    {
+        struct vram_info *lv_info =
+            get_yuv422_vram();
+
+        /*
+         * GD-D6-ZEBRA31Y-G6J3A-R2-BRIDGE-ACTIVE-SOURCE
+         *
+         * Normal LiveView keeps the established READY source.
+         *
+         * During the Z31Y entry bridge the worker is awakened by
+         * Canon's READY -> ACTIVE commit.  ACTIVE is then the
+         * current displayed YUV surface, while READY may already
+         * refer to Canon's next producer surface.
+         *
+         * Use ACTIVE only during this short transition.
+         */
+        const int gd5d4_g6j3a_bridge_active_source =
+            (gd5d4_z31y_transition_bridge_active || gd5d4_g10t_entry_render ||
+             gd5d4_g11i_info_render == 1) &&
+            !gd5d4_z31y_late_handoff_inhibit;
+
+        /* GRAPHS12: exit fade uses ordinary-LV READY from its first
+         * frame. Entry/INFO fade-out keep their established ACTIVE bridge.
+         * No alpha, cadence or ownership changes.
+         */
+        const uint32_t ready_addr =
+            gd5d4_g6j3a_bridge_active_source
+                ? DV_VRAM_ACTIVE
+                : DV_VRAM_READY;
+        if (phase_capture) phase.source = ready_addr;
+
+        if (gd5d4_g10g_active >= 0)
+        {
+            volatile struct gd5d4_g10g_record *d =
+                &gd5d4_g10g_rows[gd5d4_g10g_active];
+            d->source = (uint32_t)get_ms_clock();
+            d->source_addr = ready_addr;
+            d->ready0 = DV_VRAM_READY;
+            d->active0 = DV_VRAM_ACTIVE;
+            d->gen0 = gd5d4_z31p_commit_generation;
+        }
+        if (
+            lv_info &&
+            ready_addr
+        )
+        {
+            uint8_t *ready_vram =
+                (uint8_t *)CACHEABLE(
+                    ready_addr
+                );
+
+            const int zlh =
+                gd5d4_zebra_luma_hi_from_percent(
+                    zebra_level_hi
+                );
+
+
+            const int zll =
+                gd5d4_zebra_luma_lo_from_percent(
+                    zebra_level_lo
+                );
+
+            /*
+             * GD-D6-ZEBRA31W-ALPHA98-FEATHER
+             *
+             * Main Zebra:
+             *     250 / 255 = 98.0%
+             *
+             * Threshold feather:
+             *     235 / 255 = 92.2%
+             */
+            const uint32_t red_rgba =
+                indexed2rgb(COLOR_RED);
+
+            /*
+             * FAD05-LIVE-FADE-FRESH-FRAMES
+             *
+             * Snapshot the fade factor ONCE per render so every
+             * Zebra pixel in this frame uses the same opacity.
+             *
+             * Ordinary operation stays exactly 255/255.
+             */
+            /* Alpha changes require repainting unchanged classifications too. */
+            const int gd5d4_g10f_repaint_alpha =
+                gd5d4_g11i_info_render || /* GRAPHS15: refresh INFO alpha too. */
+                (gd5d4_z31y_exit_pending &&
+                 gd5d4_z31y_exit_fade_step >= 1 &&
+                 gd5d4_z31y_exit_fade_step <= 4) ||
+                (gd5d4_layer1_menu_entry_pending &&
+                 !gd5d4_z31y_late_handoff_inhibit &&
+                 gd5d4_fad05_alpha_scale_5d4 < 255U);
+            unsigned int gd5d4_fad05_scale =
+                gd5d4_fad05_alpha_scale_5d4;
+
+            if (gd5d4_fad05_scale > 255U)
+                gd5d4_fad05_scale = 255U;
+
+            const uint32_t gd5d4_fad05_main_alpha =
+                (
+                    0xFAU * gd5d4_fad05_scale +
+                    127U
+                ) / 255U;
+
+            const uint32_t gd5d4_fad05_edge_alpha =
+                (
+                    0xEBU * gd5d4_fad05_scale +
+                    127U
+                ) / 255U;
+
+            const uint32_t ready_color =
+                (red_rgba & 0x00FFFFFF) |
+                (gd5d4_fad05_main_alpha << 24);
+
+            const uint32_t edge_color =
+                (red_rgba & 0x00FFFFFF) |
+                (gd5d4_fad05_edge_alpha << 24);
+
+
+            const uint32_t blue_rgba =
+                indexed2rgb(COLOR_BLUE);
+
+            const uint32_t under_color =
+                (blue_rgba & 0x00FFFFFF) |
+                (gd5d4_fad05_main_alpha << 24);
+
+            const int off =
+                get_y_skip_offset_for_overlays();
+
+            int y_start =
+                os.y0 + off;
+
+            int y_end =
+                os.y_max - off;
+
+            if (y_start < strip_y0)
+                y_start = strip_y0;
+
+            if (y_end > strip_y1)
+                y_end = strip_y1;
+
+            /*
+             * 720 logical pixels / 4 = 180 analysis columns.
+             *
+             * Static scratch keeps worker stack usage tiny.
+             * Arrays are completely overwritten before use.
+             */
+            static uint16_t
+                gd5d4_z31v_xmap[180];
+
+            static uint8_t
+                gd5d4_z31v_coarse_a[180];
+
+            static uint8_t
+                gd5d4_z31v_coarse_b[180];
+
+            int x_cells =
+                (os.x_max - os.x0) / 4;
+
+            if (x_cells > 180)
+                x_cells = 180;
+
+            /*
+             * Only 180 MAP900 divisions/frame.
+             *
+             * Z31U performed this mapping in every 4x6 cell.
+             * This gives adaptive refinement some CPU headroom
+             * without changing sampling geometry.
+             */
+            for (
+                int mx = 0;
+                mx < x_cells;
+                mx++
+            )
+            {
+                const int x =
+                    os.x0 + mx * 4;
+
+                gd5d4_z31v_xmap[mx] =
+                    (uint16_t)(
+                        (x * 900) / 720
+                    );
+            }
+
+            if (y_start < y_end - 5)
+            {
+                /*
+                 * Prime first coarse Y6 row.
+                 */
+                uint32_t *ready_coarse_row =
+                    (uint32_t *)(
+                        ready_vram +
+                        BM2LV_R(y_start)
+                    );
+
+                for (
+                    int mx = 0;
+                    mx < x_cells;
+                    mx++
+                )
+                {
+                    const int lv_x =
+                        gd5d4_z31v_xmap[mx];
+
+                    const uint32_t word =
+                        ready_coarse_row[
+                            lv_x >> 1
+                        ];
+
+                    const int Y =
+                        gd5d4_g11e_pair_luma(word);
+
+                    gd5d4_z31v_coarse_a[mx] =
+                        gd5d4_z31x_luma_state(Y, zlh, zll);
+                }
+
+                uint8_t *coarse_cur =
+                    gd5d4_z31v_coarse_a;
+
+                uint8_t *coarse_next =
+                    gd5d4_z31v_coarse_b;
+
+                int my = 0;
+
+                /*
+                 * G6F:
+                 * G6E proved early rearm works, but the first attempt
+                 * may race a Canon-owned +0x48 callback.
+                 *
+                 * Retry opportunistically while the Zebra scan is
+                 * already consuming CPU.  There is no wait here.
+                 */
+                int gd5d4_g6f_rearm_done = 0;
+
+/*
+ * G6J3D-R5:
+ * Number of iterations of the existing Y6 loop.
+ */
+const int gd5d4_g4_scan_iters =
+    (y_end - y_start) / 6;
+
+
+                for (
+                    int y = y_start;
+                    y < y_end - 5;
+                    y += 6, my++
+                )
+                {
+                    /*
+                     * G6J3D-R5:
+                     * timestamp first iteration of each
+                     * dynamic scan band.
+                     *
+                     * No additional YUV read.
+                     * No wait.
+                     */
+                    if (gd5d4_g4_scan_iters > 0)
+                    {
+                        uint32_t g4_i =
+                            gd5d4_g4_active_index;
+
+                        if (
+                            g4_i <
+                            GD5D4_G4_MAX_RENDER_CALLS
+                        )
+                        {
+                            int band =
+                                (
+                                    my *
+                                    (int)GD5D4_G4_SCAN_BANDS
+                                ) /
+                                gd5d4_g4_scan_iters;
+
+                            if (
+                                band >=
+                                (int)GD5D4_G4_SCAN_BANDS
+                            )
+                                band =
+                                    (int)GD5D4_G4_SCAN_BANDS - 1;
+
+                            if (
+                                my == 0 ||
+                                band !=
+                                (
+                                    ((my - 1) *
+                                     (int)GD5D4_G4_SCAN_BANDS) /
+                                    gd5d4_g4_scan_iters
+                                )
+                            )
+                            {
+                                gd5d4_g4_scan_band_ms[
+                                    g4_i
+                                ][band] =
+                                    (uint32_t)get_ms_clock();
+                            }
+                        }
+                    }
+                    if (
+                        !gd5d4_g6f_rearm_done &&
+                        my != 0 &&
+                        ((my & 7) == 0)
+                    )
+                    {
+                        uint32_t g4_i =
+                            gd5d4_g4_active_index;
+
+                        uint32_t rearm_start_ms =
+                            0;
+
+                        if (
+                            g4_i <
+                            GD5D4_G4_MAX_RENDER_CALLS
+                        )
+                        {
+                            rearm_start_ms =
+                                (uint32_t)get_ms_clock();
+                        }
+
+                        gd5d4_g6f_rearm_done =
+                            gd5d4_z31y_g6e_early_rearm();
+
+                        if (
+                            g4_i <
+                            GD5D4_G4_MAX_RENDER_CALLS
+                        )
+                        {
+                            uint32_t rearm_end_ms =
+                                (uint32_t)get_ms_clock();
+
+                            gd5d4_g4_rearm_calls[g4_i]++;
+
+                            gd5d4_g4_rearm_ms[g4_i] +=
+                                rearm_end_ms -
+                                rearm_start_ms;
+                        }
+                    }
+
+                    const int has_next =
+                        (y + 6 < y_end);
+
+                    /*
+                     * Sample the next coarse Y6 row once.
+                     *
+                     * Across the entire frame this still totals
+                     * ~14,400 coarse Y reads, exactly the Z31T/U
+                     * base budget.
+                     */
+                    if (has_next)
+                    {
+                        uint32_t *next_row =
+                            (uint32_t *)(
+                                ready_vram +
+                                BM2LV_R(y + 6)
+                            );
+
+                        for (
+                            int mx = 0;
+                            mx < x_cells;
+                            mx++
+                        )
+                        {
+                            const int lv_x =
+                                gd5d4_z31v_xmap[mx];
+
+                            const uint32_t word =
+                                next_row[
+                                    lv_x >> 1
+                                ];
+
+                            const int Y =
+                                gd5d4_g11e_pair_luma(word);
+
+                            coarse_next[mx] =
+                                gd5d4_z31x_luma_state(Y, zlh, zll);
+                        }
+                    }
+
+                    uint32_t *out_base =
+                        dst +
+                        (oy + y) * pitch +
+                        ox;
+
+                    /*
+                     * y+2/y+4 pointers are prepared once per
+                     * coarse row. They are only dereferenced for
+                     * cells whose coarse state changes vertically.
+                     */
+                    uint32_t *ready_row2 =
+                        (uint32_t *)(
+                            ready_vram +
+                            BM2LV_R(y + 2)
+                        );
+
+                    uint32_t *ready_row4 =
+                        (uint32_t *)(
+                            ready_vram +
+                            BM2LV_R(y + 4)
+                        );
+
+                    for (
+                        int mx = 0;
+                        mx < x_cells;
+                        mx++
+                    )
+                    {
+                        const int x =
+                            os.x0 + mx * 4;
+
+                        const int lv_x =
+                            gd5d4_z31v_xmap[mx];
+
+                        uint8_t p0 =
+                            coarse_cur[mx];
+
+                        uint8_t p1 = p0;
+                        uint8_t p2 = p0;
+
+                        /*
+                         * Adaptive edge refinement.
+                         *
+                         * If the two neighbouring Y6 coarse
+                         * samples agree, the complete 4x6 cell
+                         * stays uniform and costs no extra Y read.
+                         *
+                         * If they disagree, inspect y+2/y+4.
+                         */
+                        if (
+                            has_next &&
+                            gd5d4_z31x_state_class(p0) !=
+                            gd5d4_z31x_state_class(
+                                coarse_next[mx]
+                            )
+                        )
+                        {
+                            uint32_t g4_i =
+                                gd5d4_g4_active_index;
+
+                            if (
+                                g4_i <
+                                GD5D4_G4_MAX_RENDER_CALLS
+                            )
+                            {
+                                gd5d4_g4_refined_cells[g4_i]++;
+                            }
+
+                            const uint32_t word2 =
+                                ready_row2[
+                                    lv_x >> 1
+                                ];
+
+                            const uint32_t word4 =
+                                ready_row4[
+                                    lv_x >> 1
+                                ];
+
+                            const int Y2 =
+                                gd5d4_g11e_pair_luma(word2);
+
+                            const int Y4 =
+                                gd5d4_g11e_pair_luma(word4);
+
+                            p1 =
+                                gd5d4_z31x_luma_state(Y2, zlh, zll);
+
+                            p2 =
+                                gd5d4_z31x_luma_state(Y4, zlh, zll);
+                        }
+
+                        /*
+                         * Two bits per 4x2 subcell.
+                         *
+                         * Z31X two-bit pair state:
+                         *   0 = transparent
+                         *   1 = OVER feather
+                         *   2 = OVER normal
+                         *   3 = UNDER normal
+                         */
+                        const uint8_t packed =
+                            (uint8_t)(
+                                p0 |
+                                (p1 << 2) |
+                                (p2 << 4)
+                            );
+
+                        const uint8_t old_packed =
+                            z19->z31s_delta[my][mx];
+
+                        if (
+                            packed ==
+                            old_packed &&
+                            (!gd5d4_g10f_repaint_alpha || packed == 0)
+                        )
+                            continue;
+
+                        {
+                            uint32_t g4_i =
+                                gd5d4_g4_active_index;
+
+                            if (
+                                g4_i <
+                                GD5D4_G4_MAX_RENDER_CALLS
+                            )
+                            {
+                                gd5d4_g4_changed_cells[g4_i]++;
+                            }
+                        }
+
+                        z19->z31s_delta[my][mx] =
+                            packed;
+
+                        /*
+                         * Update only 4x2 subcells whose state
+                         * actually changed.
+                         */
+                        for (
+                            int pair = 0;
+                            pair < 3;
+                            pair++
+                        )
+                        {
+                            const uint8_t old_state =
+                                (
+                                    old_packed >>
+                                    (pair * 2)
+                                ) & 3;
+
+                            const uint8_t new_state =
+                                (
+                                    packed >>
+                                    (pair * 2)
+                                ) & 3;
+
+                            if (
+                                old_state ==
+                                new_state &&
+                                (!gd5d4_g10f_repaint_alpha || new_state == 0)
+                            )
+                                continue;
+
+                            {
+                                uint32_t g4_i =
+                                    gd5d4_g4_active_index;
+
+                                if (
+                                    g4_i <
+                                    GD5D4_G4_MAX_RENDER_CALLS
+                                )
+                                {
+                                    gd5d4_g4_changed_pairs[g4_i]++;
+                                }
+                            }
+
+                            const int py =
+                                y + pair * 2;
+
+                            /*
+                             * Menu wins over Zebra.
+                             *
+                             * Do not modify a 4x2 Zebra cell if
+                             * any pixel in that cell belongs to
+                             * the current ML menu.
+                             */
+                            if (
+                                z31y_menu_live &&
+                                gd5d4_z31y_menu_cell_covered(
+                                    x,
+                                    py
+                                )
+                            )
+                                continue;
+
+                            uint32_t *row0 =
+                                out_base +
+                                (pair * 2) * pitch;
+
+                            uint32_t *row1 =
+                                row0 + pitch;
+
+                            /*
+                             * Changed pair: retire any old
+                             * pattern completely first.
+                             */
+                            /* GHOST10I: unchanged nontransparent geometry
+                             * needs only its colored pixels refreshed for alpha.
+                             * Changed geometry still retires the entire old pair.
+                             */
+                            if (old_state != new_state)
+                            {
+                                row0[x + 0] = 0;
+                                row0[x + 1] = 0;
+                                row0[x + 2] = 0;
+                                row0[x + 3] = 0;
+
+                                row1[x + 0] = 0;
+                                row1[x + 1] = 0;
+                                row1[x + 2] = 0;
+                                row1[x + 3] = 0;
+                            }
+
+                            if (new_state != 0)
+                            {
+                                const uint32_t draw_color =
+                                    (new_state == 1)
+                                        ? edge_color
+                                        : (
+                                            (new_state == 3)
+                                                ? under_color
+                                                : ready_color
+                                          );
+
+                                /*
+                                 * Classic ML diagonal phase.
+                                 */
+                                switch (py & 3)
+                                {
+                                    case 0:
+                                        row0[x + 0] =
+                                            draw_color;
+                                        row0[x + 1] =
+                                            draw_color;
+                                        break;
+
+                                    case 1:
+                                        row0[x + 1] =
+                                            draw_color;
+                                        row0[x + 2] =
+                                            draw_color;
+                                        break;
+
+                                    case 2:
+                                        row0[x + 2] =
+                                            draw_color;
+                                        row0[x + 3] =
+                                            draw_color;
+                                        break;
+
+                                    default:
+                                        row0[x + 3] =
+                                            draw_color;
+                                        row0[x + 0] =
+                                            draw_color;
+                                        break;
+                                }
+
+                                switch ((py + 1) & 3)
+                                {
+                                    case 0:
+                                        row1[x + 0] =
+                                            draw_color;
+                                        row1[x + 1] =
+                                            draw_color;
+                                        break;
+
+                                    case 1:
+                                        row1[x + 1] =
+                                            draw_color;
+                                        row1[x + 2] =
+                                            draw_color;
+                                        break;
+
+                                    case 2:
+                                        row1[x + 2] =
+                                            draw_color;
+                                        row1[x + 3] =
+                                            draw_color;
+                                        break;
+
+                                    default:
+                                        row1[x + 3] =
+                                            draw_color;
+                                        row1[x + 0] =
+                                            draw_color;
+                                        break;
+                                }
+                            }
+                        }
+                    }
+
+                    if (has_next)
+                    {
+                        uint8_t *tmp =
+                            coarse_cur;
+
+                        coarse_cur =
+                            coarse_next;
+
+                        coarse_next =
+                            tmp;
+                    }
+                }
+            }
+        }
+    }
+
+    if (phase_capture) phase.raster = get_ms_clock();
+    if (gd5d4_g10g_active >= 0)
+        gd5d4_g10g_rows[gd5d4_g10g_active].scan = (uint32_t)get_ms_clock();
+    gd5d4_g4_phase_stamp(
+        gd5d4_g4_scan_done_ms
+    );
+
+#ifdef FEATURE_HISTOGRAM
+    gd5d4_copy_histogram_rgba_cached(
+        dst,
+        pitch,
+        ox,
+        oy
+    );
+#endif
+
+    if (phase_capture) phase.wf0 = get_ms_clock();
+#ifdef FEATURE_WAVEFORM
+    gd5d4_draw_small_waveform_rgba_cached(
+        dst,
+        pitch,
+        ox,
+        oy
+    );
+    gd5d4_draw_large_waveform_rgba_cached(dst, pitch, ox, oy);
+#endif
+    if (phase_capture) phase.wf1 = get_ms_clock();
+
+    if (
+        gd5d4_layer1_menu_entry_pending &&
+        (
+            gd5d4_z31y_late_handoff_inhibit ||
+            (!gd5d4_z31y_transition_bridge_active && !gd5d4_g10t_entry_render)
+        )
+    )
+        return -20;
+
+    /*
+     * Z31D:
+     * do NOT swap A/B.
+     *
+     * Flush the cached writes and ask XIMR to re-render the same
+     * surface already selected as layer1 input.
+     */
+    gd5d4_g4_phase_stamp(
+        gd5d4_g4_pre_exec_ms
+    );
+
+    if (
+        gd5d4_g3_trace_active() &&
+        !gd5d4_g3_before_execute_ms
+    )
+    {
+        gd5d4_g3_before_execute_ms =
+            (uint32_t)get_ms_clock();
+    }
+
+    if (gd5d4_z31y_exit_pending &&
+        gd5d4_z31y_exit_fade_step >= 2 &&
+        gd5d4_z31y_exit_fade_step <= 4)
+        gd5d4_g10e_phase[5 + (gd5d4_z31y_exit_fade_step - 2) * 2] =
+            (uint32_t)get_ms_clock();
+    if (gd5d4_g10g_active >= 0)
+        gd5d4_g10g_rows[gd5d4_g10g_active].exec0 = (uint32_t)get_ms_clock();
+    if (phase_capture) phase.exec0 = get_ms_clock();
+    int g3_execute_rc =
+        test31e_5d4_gdraw_execute_visible();
+    if (phase_capture) {
+        phase.end = get_ms_clock();
+        phase.ready_end = DV_VRAM_READY; phase.active_end = DV_VRAM_ACTIVE;
+        phase.gen_end = gd5d4_z31p_commit_generation; phase.rc = g3_execute_rc;
+        gd5d4_g12c_store(&phase);
+    }
+    if (gd5d4_g10g_active >= 0)
+    {
+        volatile struct gd5d4_g10g_record *d =
+            &gd5d4_g10g_rows[gd5d4_g10g_active];
+        d->exec1 = (uint32_t)get_ms_clock();
+        d->ready1 = DV_VRAM_READY;
+        d->active1 = DV_VRAM_ACTIVE;
+        d->gen1 = gd5d4_z31p_commit_generation;
+    }
+
+    gd5d4_g4_phase_stamp(
+        gd5d4_g4_post_exec_ms
+    );
+
+    if (
+        gd5d4_g3_trace_active() &&
+        !gd5d4_g3_after_execute_ms
+    )
+    {
+        gd5d4_g3_after_execute_ms =
+            (uint32_t)get_ms_clock();
+
+        gd5d4_g3_execute_rc =
+            (uint32_t)g3_execute_rc;
+    }
+
+    /*
+     * GHOST09A:
+     * frame-driven post-ML fade.
+     *
+     * No timer and no sleeps. Failed XIMR executes do not advance
+     * the lifecycle and therefore cannot prematurely unlock DELETE.
+     */
+    return g3_execute_rc;
+}
+#endif
+
+
+#ifdef FEATURE_WAVEFORM
+/*
+ * GD-D6-ZEBRA27J-A-FULLSCREEN-XIMR
+ *
+ * Fullscreen Waveform keeps upstream's exclusive semantics:
+ * Zebra is not composited while Fullscreen is selected.
+ *
+ * Avoid an additional ~1.4 MiB RGBA cache.  hist_build() already
+ * produces the compact 180x120 Waveform analysis buffer; expand
+ * that directly into the inactive dedicated layer1 backbuffer.
+ */
+static int
+gd5d4_render_fullscreen_waveform_rgba_locked(void)
+{
+    if (!waveform_draw || waveform_size != 2)
+        return -30;
+
+    if (gd5d4_layer1_menu_entry_pending && !gd5d4_graph_entry_allowed())
+        return -20;
+
+    /*
+     * Preserve upstream Fullscreen half-shutter semantics:
+     * temporarily hide the graph rather than presenting stale data.
+     */
+    if (get_halfshutter_pressed())
+    {
+        uint32_t *blank = 0;
+        uint32_t pitch = 0;
+        uint32_t ox = 0;
+        uint32_t oy = 0;
+
+        int rc =
+            test149_5d4_gdraw_begin_rgba(
+                &blank,
+                &pitch,
+                &ox,
+                &oy
+            );
+
+        if (rc != 0 || !blank)
+            return rc ? rc : -31;
+
+        if (gd5d4_layer1_menu_entry_pending && !gd5d4_graph_entry_allowed())
+            return -20;
+
+        return test149_5d4_gdraw_present_rgba();
+    }
+
+    /*
+     * One low-cadence YUV scan.
+     * Histogram may also be enabled in configuration, but upstream
+     * intentionally does not DISPLAY Histogram in Fullscreen mode.
+     */
+    hist_build();
+
+    if (!waveform)
+        return -32;
+
+    if (gd5d4_layer1_menu_entry_pending && !gd5d4_graph_entry_allowed())
+        return -20;
+
+    uint32_t *dst = 0;
+    uint32_t pitch = 0;
+    uint32_t ox = 0;
+    uint32_t oy = 0;
+
+    /*
+     * begin_rgba() clears the complete visible 720x480 region.
+     * Fullscreen subsequently overwrites every logical pixel.
+     */
+    int rc =
+        test149_5d4_gdraw_begin_rgba(
+            &dst,
+            &pitch,
+            &ox,
+            &oy
+        );
+
+    if (rc != 0 || !dst)
+        return rc ? rc : -33;
+
+    gd5d4_waveform_palette_init();
+
+
+    /* WAVEFORM01: classify each compact cell once, then expand its exact
+     * RGBA value to the same 4x4 block. Preserve source, palette, fade and
+     * presentation order; no additional cache or memory allocation.
+     */
+    for (int src_y = WAVEFORM_HEIGHT - 1; src_y >= 0; src_y--)
+    {
+        const int wf_row = WAVEFORM_HEIGHT - src_y - 1;
+        for (int x = 0; x < WAVEFORM_WIDTH; x++)
+        {
+            uint32_t count = (waveform[x + wf_row * WAVEFORM_WIDTH] * 42U) >> 7;
+            int pal;
+            if (count > 37U) pal = COLOR_RED;
+            else if (count > 0U) pal = count + 43;
+            else if (src_y == ((WAVEFORM_HEIGHT * 1) >> 2)) pal = COLOR_BLUE;
+            else if (src_y == ((WAVEFORM_HEIGHT * 2) >> 2)) pal = 0xE;
+            else if (src_y == ((WAVEFORM_HEIGHT * 3) >> 2)) pal = COLOR_BLUE;
+            else pal = waveform_bg;
+            const uint32_t rgba = gd5d4_graph_fade_rgba(gd5d4_waveform_rgba_lut[pal & 0xFF]);
+            for (int ky = 0; ky < 4; ky++)
+            {
+                uint32_t *out = dst + (oy + src_y * 4 + ky) * pitch + ox + x * 4;
+                out[0] = rgba; out[1] = rgba; out[2] = rgba; out[3] = rgba;
+            }
+        }
+    }
+
+    if (gd5d4_layer1_menu_entry_pending && !gd5d4_graph_entry_allowed())
+        return -20;
+
+    return test149_5d4_gdraw_present_rgba();
+}
+#endif
+
+
+/* GHOST12A: upstream RGB semantics in dedicated 5D4 layer1.
+ * Baseline scope RGB alone. No reuse of the two-bit Luma delta cache.
+ */
+/* GHOST12F: bounded lazy-allocated capture; manual export inside ML only.
+ * Generation and pointer changes are ordering clues, not source frame age.
+ * All shared capture state is accessed under the existing BMP lock.
+ */
+static MENU_SELECT_FUNC(gd5d4_g12c_arm)
+{
+    (void)priv; (void)delta;
+    int allowed = 0;
+    BMP_LOCK(
+        if (gui_menu_shown()) {
+            gd5d4_g12c_armed = 0;
+            gd5d4_g12c_count = 0;
+            allowed = 1;
+        }
+    );
+    if (!allowed) return;
+    /* Allocated once, only from an explicit menu action after boot.
+     * Retain until shutdown: no worker can race with a free/reallocation.
+     * Count stays zero and capture stays stopped on allocation failure.
+     */
+    if (!gd5d4_g12c_rows)
+        gd5d4_g12c_rows = malloc(sizeof(*gd5d4_g12c_rows) * GD5D4_G12C_MAX);
+    BMP_LOCK(
+        if (gui_menu_shown() && gd5d4_g12c_rows)
+            gd5d4_g12c_armed = 1;
+    );
+}
+static MENU_SELECT_FUNC(gd5d4_g12c_save)
+{
+    (void)priv; (void)delta;
+    unsigned n = 0;
+    int allowed = 0;
+    BMP_LOCK(
+        if (gui_menu_shown()) {
+            gd5d4_g12c_armed = 0;
+            n = gd5d4_g12c_count;
+            allowed = 1;
+        }
+    );
+    if (!allowed) return;
+    FILE *f = FIO_CreateFileOrAppend("ML/LOGS/Z12CTIME.TXT");
+    if (!f) return;
+    my_fprintf(f, "GRAPHS15 RAM_PHASES count=%08x ms hex cfg:alpha8,wf2,hist,exit,entry,info2,zebra\n", n);
+    for (unsigned i = 0; i < n; i++) {
+        const struct gd5d4_g12c_row *d = &gd5d4_g12c_rows[i];
+        my_fprintf(f, "%08x start=%08x begin=%08x clear=%08x raster=%08x end=%08x src=%08x ready_end=%08x active_end=%08x gen0=%08x gen1=%08x wf0=%08x wf1=%08x exec0=%08x cfg=%08x rc=%d\n",
+            i, d->start, d->begin, d->clear, d->raster, d->end,
+            d->source, d->ready_end, d->active_end, d->gen_start, d->gen_end,
+            d->wf0, d->wf1, d->exec0, d->config, d->rc);
+    }
+    FIO_CloseFile(f);
+}
+
+static int gd5d4_g12a_rgb_only(void)
+{
+    return zebra_draw && zebra_colorspace == 1 && !hist_draw && !waveform_draw;
+}
+
+static unsigned int gd5d4_g12a_rgb_state(int Y, int R, int G, int B, int hi, int lo)
+{
+    if (Y < lo) return 8U;
+    return (R > hi ? 4U : 0U) | (G > hi ? 2U : 0U) | (B > hi ? 1U : 0U);
+}
+
+static int gd5d4_g12a_render_rgb_locked(void)
+{
+    if (!gd5d4_g12a_rgb_only() || gui_menu_shown() || gd5d4_z31y_menu_active) return -32;
+    if (gd5d4_layer1_menu_entry_pending && !gd5d4_graph_entry_allowed()) return -20;
+    if (!lv_luma_is_accurate() || !(zebra_rec || NOT_RECORDING)) return -33;
+    /* GRAPHS12: keep RGB exit source policy aligned with Luma. */
+    const int use_active = gd5d4_z31y_transition_bridge_active ||
+        gd5d4_g10t_entry_render || gd5d4_g11i_info_render == 1;
+    /* Exclude entry/exit/INFO fades: measure ordinary RGB tracking. */
+    const int capture = 0 && gd5d4_g12c_armed && !use_active &&
+        !gd5d4_z31y_exit_pending && !gd5d4_g11i_info_render &&
+        !gd5d4_layer1_menu_entry_pending && gd5d4_fad05_alpha_scale_5d4 == 255U;
+    struct gd5d4_g12c_row trace = {0};
+    if (capture) { trace.start = get_ms_clock(); trace.gen_start = gd5d4_z31p_commit_generation; }
+    uint32_t address = use_active ? DV_VRAM_ACTIVE : DV_VRAM_READY;
+    struct vram_info *lv_info = get_yuv422_vram();
+    if (!lv_info || !address) return -34;
+    uint8_t *source = (uint8_t *)CACHEABLE(address);
+    uint32_t *dst = 0, pitch = 0, ox = 0, oy = 0;
+    int rc = test31d_5d4_gdraw_begin_visible_rgba(&dst, &pitch, &ox, &oy);
+    if (rc != 0 || !dst) return rc ? rc : -35;
+    if (capture) { trace.begin = get_ms_clock(); trace.source = address; }
+    const int off = get_y_skip_offset_for_overlays();
+    const int x0 = COERCE(os.x0, 0, 720), x1 = COERCE(os.x_max, 0, 720);
+    const int y0 = COERCE(os.y0 + off, 0, 480), y1 = COERCE(os.y_max - off, 0, 480);
+    /* GHOST12J: reuse Luma's per-physical-surface byte cache at full opacity.
+     * A reserved menu-generation value distinguishes RGB from Luma. Luma
+     * already invalidates any nonzero generation on return to ordinary LV.
+     * Geometry is packed only within exact bounded fields; other layouts
+     * and all transitions take the unconditional raster path.
+     */
+    struct gd5d4_z19_state *rgb_cache = 0;
+    uint32_t rgb_geometry = 0;
+    int rgb_valid = 0;
+    if (!use_active && !gd5d4_z31y_exit_pending && !gd5d4_g11i_info_render &&
+        !gd5d4_layer1_menu_entry_pending && gd5d4_fad05_alpha_scale_5d4 == 255U &&
+        x0 == 0 && x1 == 720 && y0 == 0 && y1 == 480 &&
+        pitch < 2048U && ox < 1024U && oy < 1024U)
+    {
+        rgb_cache = gd5d4_z19_select(dst);
+        rgb_geometry = pitch | (ox << 11) | (oy << 21);
+        rgb_valid = !rgb_cache->full_clear && rgb_cache->z31s_delta_valid &&
+            rgb_cache->z31y_menu_generation == 0xFFFFFFFFU &&
+            rgb_cache->count == rgb_geometry;
+    }
+    else gd5d4_z19_reset = 1;
+    /* GHOST12H: the sampled rectangle is completely overwritten below,
+     * including transparent cells. Clear only its complement to retire menu
+     * pixels and previous layouts; empty rectangles require a full clear.
+     */
+    for (int y = 0; y < 480; y++)
+    {
+        uint32_t *out = dst + (oy + y) * pitch + ox;
+        if (y < y0 || y >= y1 || x0 >= x1)
+            memset(out, 0, 720U * sizeof(uint32_t));
+        else
+        {
+            if (x0) memset(out, 0, x0 * sizeof(uint32_t));
+            if (x1 < 720) memset(out + x1, 0, (720 - x1) * sizeof(uint32_t));
+        }
+    }
+    if (capture) trace.clear = get_ms_clock();
+    const int hi = zebra_level_hi * 255 / 100 - 1;
+    const int lo = zebra_level_lo * 255 / 100;
+    uint32_t pixels[4][9][4];
+    for (unsigned phase = 0; phase < 4; phase++)
+        for (unsigned state = 0; state < 9; state++)
+        {
+            uint32_t packed = (uint32_t)zebra_rgb_color(state == 8, state & 4, state & 2, state & 1, phase);
+            for (unsigned k = 0; k < 4; k++)
+            {
+                unsigned pal = (packed >> (k * 8U)) & 0xFFU;
+                pixels[phase][state][k] = pal ? gd5d4_graph_fade_rgba(indexed2rgb(pal)) : 0;
+            }
+        }
+    for (int y = y0; y < y1; y += 2)
+    {
+        const uint32_t *row = (const uint32_t *)(source + BM2LV_R(y));
+        for (int x = x0; x < x1; x += 4)
+        {
+            uint32_t word = row[(x * 5) >> 3];
+            int Y, R, G, B;
+            COMPUTE_UYVY2YRGB(word, Y, R, G, B);
+            unsigned state = gd5d4_g12a_rgb_state(Y, R, G, B, hi, lo);
+            if (rgb_cache)
+            {
+                uint8_t *prior = &rgb_cache->z31s_delta[y >> 1][x >> 2];
+                if (rgb_valid && *prior == state) continue;
+                *prior = state;
+            }
+            for (int dy = 0; dy < 2 && y + dy < y1; dy++)
+            {
+                uint32_t *out = dst + (oy + y + dy) * pitch + ox;
+                const uint32_t *cell = pixels[(y + dy) & 3][state];
+                if (x + 4 <= x1)
+                {
+                    out[x] = cell[0];
+                    out[x + 1] = cell[1];
+                    out[x + 2] = cell[2];
+                    out[x + 3] = cell[3];
+                }
+                else
+                    for (int dx = 0; x + dx < x1; dx++)
+                        out[x + dx] = cell[dx];
+            }
+        }
+    }
+    if (rgb_cache)
+    {
+        rgb_cache->z31y_menu_generation = 0xFFFFFFFFU;
+        rgb_cache->count = rgb_geometry;
+        rgb_cache->full_clear = 0;
+        rgb_cache->z31s_delta_valid = 1;
+    }
+    if (capture) trace.raster = get_ms_clock();
+    if (gui_menu_shown() || gd5d4_z31y_menu_active ||
+        (gd5d4_layer1_menu_entry_pending && !gd5d4_graph_entry_allowed())) return -20;
+    rc = test31e_5d4_gdraw_execute_visible();
+    if (capture) {
+        trace.end = get_ms_clock(); trace.rc = rc;
+        trace.ready_end = DV_VRAM_READY; trace.active_end = DV_VRAM_ACTIVE;
+        trace.gen_end = gd5d4_z31p_commit_generation;
+        gd5d4_g12c_store(&trace);
+    }
+    return rc;
+}
+
+/* FOCUS01: RGBA dots from the local upstream Laplacian and color map.
+ * Standalone only, BMP_LOCK owned; no writes to Canon YUV or legacy BMP.
+ */
+
+#ifdef CONFIG_5D4
+
+/*
+ * LIVEGND MASK01-B
+ *
+ * Dedicated static RGBA renderer.
+ *
+ * No YUV access is required: this is only a visual guide.
+ * The existing 5D4 visible-layer lifecycle owns begin/execute.
+ */
+static int
+gd5d4_render_live_gnd_locked(void)
+{
+    if (!gd5d4_live_gnd_scope())
+        return -40;
+
+    if (!(global_draw & 1))
+        return -41;
+
+    if (
+        gui_menu_shown() ||
+        gd5d4_z31y_menu_active
+    )
+        return -20;
+
+    if (
+        gd5d4_layer1_menu_entry_pending &&
+        !gd5d4_graph_entry_allowed()
+    )
+        return -20;
+
+    /*
+     * Ordinary publication requires stable LiveView.
+     *
+     * Entry bridge / fade is already an established 5D4 lifecycle
+     * and may temporarily run through the invisible 0x4A host.
+     */
+    if (
+        !gd5d4_g10t_entry_render &&
+        !gd5d4_z31y_transition_bridge_active &&
+        (
+            !lv_5d4 ||
+            lv_paused ||
+            !DISPLAY_IS_ON ||
+            PLAY_OR_QR_MODE ||
+            CURRENT_GUI_MODE != 0 ||
+            gui_state != GUISTATE_IDLE ||
+            !job_state_ready_to_take_pic()
+        )
+    )
+        return -42;
+
+    uint32_t *dst = 0;
+    uint32_t pitch = 0;
+    uint32_t ox = 0;
+    uint32_t oy = 0;
+
+    int rc =
+        test31d_5d4_gdraw_begin_visible_rgba(
+            &dst,
+            &pitch,
+            &ox,
+            &oy
+        );
+
+    if (rc != 0 || !dst)
+        return rc ? rc : -43;
+
+    /*
+     * Standalone MASK01 owns the whole logical ML layer.
+     * Start from transparent on every prototype frame so no
+     * menu/overlay pixels can survive lifecycle transitions.
+     */
+    for (unsigned y = 0; y < 480U; y++)
+    {
+        memset(
+            dst + (oy + y) * pitch + ox,
+            0,
+            720U * sizeof(uint32_t)
+        );
+    }
+
+    const int center_y = 240;
+
+    /*
+     * Hard: narrow transition.
+     * Soft: deliberately wide transition.
+     *
+     * These widths are visual placeholders only; they do not yet
+     * represent a calibrated optical GND profile.
+     */
+    const int half_width =
+        live_gnd_soft ? 72 : 12;
+
+    const int top =
+        MAX(0, center_y - half_width);
+
+    const int bottom =
+        MIN(479, center_y + half_width);
+
+    const int span =
+        MAX(1, bottom - top);
+
+    uint32_t cyan =
+        gd5d4_graph_fade_rgba(
+            indexed2rgb(COLOR_CYAN)
+        );
+
+    uint32_t white =
+        gd5d4_graph_fade_rgba(
+            indexed2rgb(COLOR_WHITE)
+        );
+
+    /*
+     * Ordered sparse mask:
+     *
+     * upper edge = denser
+     * lower edge = progressively transparent
+     *
+     * We intentionally use holes rather than a full opaque fill,
+     * so the Canon LiveView scene remains readable underneath.
+     */
+    for (int y = top; y <= bottom; y++)
+    {
+        uint32_t *row =
+            dst +
+            (oy + y) * pitch +
+            ox;
+
+        int density =
+            ((bottom - y) * 7) /
+            span;
+
+        for (int x = 0; x < 720; x++)
+        {
+            int phase =
+                (x + ((y & 7) * 3)) & 7;
+
+            if (phase < density)
+                row[x] = cyan;
+        }
+    }
+
+    /*
+     * Reference line used by the future position/angle editor.
+     */
+    {
+        uint32_t *row =
+            dst +
+            (oy + center_y) * pitch +
+            ox;
+
+        for (int x = 0; x < 720; x++)
+            row[x] = white;
+    }
+
+    /*
+     * Recheck ownership immediately before publication.
+     */
+    if (
+        gui_menu_shown() ||
+        gd5d4_z31y_menu_active ||
+        (
+            gd5d4_layer1_menu_entry_pending &&
+            !gd5d4_graph_entry_allowed()
+        )
+    )
+        return -20;
+
+    if (
+        !gd5d4_g10t_entry_render &&
+        !gd5d4_z31y_transition_bridge_active &&
+        (
+            !lv_5d4 ||
+            lv_paused ||
+            !DISPLAY_IS_ON ||
+            PLAY_OR_QR_MODE ||
+            CURRENT_GUI_MODE != 0 ||
+            gui_state != GUISTATE_IDLE ||
+            !job_state_ready_to_take_pic()
+        )
+    )
+        return -42;
+
+    return
+        test31e_5d4_gdraw_execute_visible();
+}
+
+#endif
+
+
+static int gd5d4_render_focus_locked(void)
+{
+    static int thr = 50, increment = 1, delta = 0;
+    struct vram_info *v = get_yuv422_vram();
+    const uint32_t addr = (gd5d4_z31y_transition_bridge_active || gd5d4_g10t_entry_render || gd5d4_g11i_info_render == 1)
+        ? DV_VRAM_ACTIVE : DV_VRAM_READY;
+    if (!gd5d4_focus_scope() || !v || !addr || v->pitch < 1800) return -35;
+    /* FOCUS04: read Canon's actual INFO mode at both publication gates;
+     * the cached lv_disp_mode can lag native INFO when no fade intercepts it.
+     */
+    if (LV_OVERLAYS_MODE != LV_OVERLAYS_MODE_CLEAN) return -37;
+    if (gui_menu_shown() || gd5d4_z31y_menu_active ||
+        (gd5d4_layer1_menu_entry_pending && !gd5d4_graph_entry_allowed())) return -20;
+    /* FOCUS02: never publish over a Canon shooting/review transition.
+     * Entry fade may own the invisible 0x4A host; ordinary frames need idle LV.
+     */
+    if (!gd5d4_g10t_entry_render && !gd5d4_z31y_transition_bridge_active &&
+        (!lv_5d4 || lv_paused || !DISPLAY_IS_ON || PLAY_OR_QR_MODE ||
+         CURRENT_GUI_MODE != 0 || gui_state != GUISTATE_IDLE ||
+         !job_state_ready_to_take_pic())) return -36;
+    uint32_t *dst = 0, pitch = 0, ox = 0, oy = 0;
+    int rc = test31d_5d4_gdraw_begin_visible_rgba(&dst, &pitch, &ox, &oy);
+    if (rc || !dst) return rc ? rc : -1;
+    /* FOCUS04: same visible-surface publication as Zebra. Reuse its
+     * per-surface storage exclusively for up to 2000 packed dot coordinates.
+     * Foreign contents/layouts and interrupted frames take a full clear.
+     */
+    struct gd5d4_z19_state *st = gd5d4_z19_select(dst);
+    const uint32_t layout = (ox & 0xffffU) | (oy << 16);
+    if (st->full_clear || st->z31y_menu_generation != 0xfffffffeU ||
+        st->delta_valid != (int)pitch || (uint32_t)st->z31s_delta_valid != layout ||
+        st->count > 2000U) {
+        for (int y = 0; y < 480; y++)
+            memset(dst + (oy + y) * pitch + ox, 0, 720 * sizeof(uint32_t));
+    } else {
+        for (uint32_t i = 0; i < st->count; i++) {
+            const struct gd5d4_z19_run *q = &st->runs[i];
+            uint32_t pos = q->x0 | ((uint32_t)q->x1 << 8) | ((uint32_t)q->y2 << 16);
+            unsigned int y = pos / 720U, x = pos % 720U;
+            uint32_t *out = dst + (oy + y) * pitch + ox + x;
+            out[0] = out[1] = out[pitch] = out[pitch + 1] = 0;
+        }
+    }
+    st->count = 0;
+    st->full_clear = 1; /* Remains invalid if a guard or execute rejects frame. */
+    const uint8_t *source = (const uint8_t *)CACHEABLE(addr);
+    const int off = get_y_skip_offset_for_overlays();
+    const int x0 = MAX(os.x0 + 8, 8), x1 = MIN(os.x_max - 8, 712);
+    const int y0 = MAX(os.y0 + off + 8, 8), y1 = MIN(os.y_max - off - 8, 472);
+    int samples = 0, over = 0, dots = 0;
+    for (int y = y0; y < y1; y += 3) {
+        const uint8_t *row = source + BM2LV_R(y);
+        for (int x = x0; x < x1; x += 2) {
+            const uint8_t *pixel = row + ((x * 900) / 720) * 2 + 1;
+            int e = calc_peak(pixel, v->pitch);
+            samples++;
+            if (e < thr) continue;
+            over++;
+            if (dots++ >= 2000) continue;
+            uint32_t color = gd5d4_graph_fade_rgba(indexed2rgb(get_focus_color(thr, e)));
+            uint32_t *out = dst + (oy + y) * pitch + ox + x;
+            out[0] = out[1] = color; out[pitch] = out[pitch + 1] = color;
+            uint32_t pos = y * 720U + x;
+            struct gd5d4_z19_run *q = &st->runs[st->count++];
+            q->x0 = pos; q->x1 = pos >> 8; q->y2 = pos >> 16;
+        }
+    }
+    /* Keep contrast classification stable across the opacity sequence.
+     * Fresh source geometry is still sampled at every level.
+     */
+    if (samples && !gd5d4_layer1_menu_entry_pending &&
+        !gd5d4_z31y_exit_pending && !gd5d4_g11i_info_render) {
+        int previous = thr;
+        if (1000 * over / samples > focus_peaking_pthr) {
+            increment = delta > 0 ? increment + 1 : 1; thr += increment;
+        } else {
+            increment = delta < 0 ? increment + 1 : 1; thr -= increment;
+        }
+        increment = COERCE(increment, -5, 5); thr = COERCE(thr, 15, 255);
+        delta = thr - previous;
+    }
+    /* FOCUS04: read Canon's actual INFO mode at both publication gates;
+     * the cached lv_disp_mode can lag native INFO when no fade intercepts it.
+     */
+    if (LV_OVERLAYS_MODE != LV_OVERLAYS_MODE_CLEAN) return -37;
+    if (gui_menu_shown() || gd5d4_z31y_menu_active ||
+        (gd5d4_layer1_menu_entry_pending && !gd5d4_graph_entry_allowed())) return -20;
+    /* FOCUS02: never publish over a Canon shooting/review transition.
+     * Entry fade may own the invisible 0x4A host; ordinary frames need idle LV.
+     */
+    if (!gd5d4_g10t_entry_render && !gd5d4_z31y_transition_bridge_active &&
+        (!lv_5d4 || lv_paused || !DISPLAY_IS_ON || PLAY_OR_QR_MODE ||
+         CURRENT_GUI_MODE != 0 || gui_state != GUISTATE_IDLE ||
+         !job_state_ready_to_take_pic())) return -36;
+    rc = test31e_5d4_gdraw_execute_visible();
+    if (!rc) {
+        st->z31y_menu_generation = 0xfffffffeU;
+        st->delta_valid = pitch;
+        st->z31s_delta_valid = layout;
+        st->full_clear = 0;
+    }
+    return rc;
+}
+
+static int
+gd5d4_render_histogram_content_locked(void)
+{
+#ifdef CONFIG_5D4
+    if (gd5d4_live_gnd_scope())
+        return gd5d4_render_live_gnd_locked();
+#endif
+
+    if (gd5d4_focus_scope()) return gd5d4_render_focus_locked();
+    if (gd5d4_g12a_rgb_only()) return gd5d4_g12a_render_rgb_locked();
+#ifdef FEATURE_WAVEFORM
+    /*
+     * Fullscreen owns the entire dedicated layer1 frame.
+     * Do this before considering any Zebra fast path.
+     */
+    if (WAVEFORM_FULLSCREEN)
+        return
+            gd5d4_render_fullscreen_waveform_rgba_locked();
+#endif
+#ifdef FEATURE_WAVEFORM
+    /* GRAPHS11: split-scope analysis belongs exclusively to low priority;
+     * the fast path consumes the published cache, including INFO/ML fades.
+     */
+    if (waveform_draw && waveform_size <= 1 && !hist_draw &&
+        !gd5d4_g11_waveform_split_scope())
+        gd5d4_waveform_cache_refresh();
+#endif
+#ifdef FEATURE_ZEBRA
+    /*
+     * GD-D6-ZEBRA27H-A:
+     *
+     * Direct READY-driven RGBA supports:
+     * - Zebra
+     * - Zebra + Small Waveform
+     * - Zebra + Large Waveform
+     * - Zebra + YUV Histogram
+     * - Zebra + YUV Histogram + Small Waveform
+     * - Zebra + YUV Histogram + Large Waveform
+     *
+     * RAW Histogram remains legacy.
+     * Fullscreen Waveform uses its own exclusive direct-RGBA path.
+     */
+    if (
+        (zebra_draw || hist_draw || waveform_draw) &&
+        (!zebra_draw || zebra_colorspace == 0) &&
+        (!waveform_draw || waveform_size <= 1) &&
+        (!hist_draw || hist_type < 2)
+    )
+    {
+        return gd5d4_render_zebra_luma_rgba_locked();
+    }
+#endif
+    if (gd5d4_layer1_menu_entry_pending && !gd5d4_graph_entry_allowed())
+        return -20;
+
+    hist_build();
+
+    int publish_rc = -1;
+
+    BMP_LOCK(
+        uint8_t *src = bmp_vram();
+
+        if (src)
+        {
+            /*
+             * Start from a clean transparent indexed frame.
+             * Never inherit stale ML-menu pixels.
+             */
+            for (uint32_t y = 0; y < 480; y++)
+                memset(src + BM(0, y), 0, 720);
+
+            /*
+             * GD-D6-ZEBRA1-LUMA:
+             * full-frame Zebra first; graphs are subsequently
+             * rendered on top of it.
+             */
+#ifdef FEATURE_ZEBRA
+            gd5d4_draw_zebra_luma_locked(src);
+#endif
+
+            /*
+             * Keep the hardware-validated Histogram placement.
+             */
+#ifdef FEATURE_HISTOGRAM
+            if (hist_draw)
+                hist_draw_image(560, 80);
+#endif
+
+            /*
+             * GD-D6-WAVE1-R1:
+             * render Small Waveform into the same indexed frame.
+             * 180x54 at x=360 leaves separation from Histogram.
+             */
+#ifdef FEATURE_WAVEFORM
+            /*
+             * Z27D:
+             * the dedicated 5D4 graph renderer currently has only
+             * hardware-tested geometry for Small Waveform.
+             */
+            if (waveform_draw && waveform_size == 0)
+                waveform_draw_image(360, 80, 54);
+#endif
+
+            publish_rc =
+                gd5d4_publish_indexed_layer1_locked(src);
+        }
+    )
+
+    if (publish_rc == 0)
+        ml_refresh_display_needed = 0;
+
+    return publish_rc;
+}
+
+
+/*
+ * Z31Y-B:
+ * TESTLV6 menu and READY Zebra share dedicated layer1.
+ */
+/* GHOST10T: fresh YUV analysis for each entry alpha level.
+ * No new semaphore wait/FIO; same lock as old rescale transactions.
+ * Failed render skips later levels; menu keeps final inhibit/clear handoff.
+ */
+/* GHOST11D: recheck menu ownership under BMP_LOCK before any buffer
+ * operation. A menu-live frame sampled before a feature toggle must not
+ * fall through to the clearing/indexed renderer after Zebra becomes OFF.
+ */
+static int gd5d4_g11d_menu_render_allowed(void)
+{
+    if (!gui_menu_shown() && !gd5d4_z31y_menu_active)
+        return 1;
+    return gui_menu_shown() && gd5d4_z31y_menu_active &&
+        lv_5d4 && DISPLAY_IS_ON && lv_disp_mode == 0 && !lv_paused &&
+        CURRENT_GUI_MODE == 0x4A && (global_draw & 1) &&
+        zebra_draw && zebra_colorspace == 0 && !hist_draw && !waveform_draw;
+}
+
+static int gd5d4_render_histogram_frame(void)
+{
+    if (gd5d4_g11i_info_busy && !gd5d4_g11i_info_render) return -23;
+    if (!gd5d4_g11d_menu_render_allowed()) return -22;
+    if (gd5d4_layer1_menu_entry_pending && !gd5d4_graph_entry_allowed()) return -20;
+    if (
+        gd5d4_z31y_exit_pending &&
+        gd5d4_z31y_exit_fade_step == 1 &&
+        !gd5d4_z31y_exit_buffers_cleared &&
+        !gui_menu_shown() &&
+        CURRENT_GUI_MODE == 0
+    )
+    {
+        if (!gd5d4_g10e_phase[2])
+            gd5d4_g10e_phase[2] = (uint32_t)get_ms_clock();
+        gd5d4_g10j_stamp(14, 0);
+        int gd5d4_g10_clear_rc =
+            test26e_5d4_gdraw_clear_both_keepalive();
+        gd5d4_g10j_stamp(15, (uint32_t)gd5d4_g10_clear_rc);
+        gd5d4_g10e_phase[3] = (uint32_t)get_ms_clock();
+
+        if (gd5d4_g10_clear_rc != 0)
+            return gd5d4_g10_clear_rc;
+
+        gd5d4_z19_reset = 1;
+        gd5d4_z31y_exit_buffers_cleared = 1;
+
+        if (!gd5d4_g10c_clear_ms)
+        {
+            gd5d4_g10c_clear_ms =
+                (uint32_t)get_ms_clock();
+        }
+    }
+
+    int rc = gd5d4_render_histogram_content_locked();
+    if (
+        rc == 0 &&
+        gd5d4_z31y_exit_pending &&
+        !gui_menu_shown() &&
+        CURRENT_GUI_MODE == 0
+    )
+    {
+        if (!gd5d4_g10c_postexit_zebra_ms)
+        {
+            gd5d4_g10c_postexit_zebra_ms =
+                (uint32_t)get_ms_clock();
+        }
+
+        if (gd5d4_z31y_exit_fade_step >= 1 &&
+            gd5d4_z31y_exit_fade_step <= 4 &&
+            gd5d4_z31y_exit_buffers_cleared &&
+            !gd5d4_z31y_menu_active)
+        {
+            if (gd5d4_z31y_exit_buffers_cleared && !gd5d4_g10e_phase[4])
+                gd5d4_g10e_phase[4] = (uint32_t)get_ms_clock();
+            gd5d4_z31y_exit_fade_presented();
+        }
+
+        /*
+         * GHOST10F releases after four successful live fade frames.
+         */
+        if (
+            !gd5d4_z31y_exit_pending &&
+            !gd5d4_g10c_release_ms
+        )
+        {
+            gd5d4_g10c_release_ms =
+                (uint32_t)get_ms_clock();
+        }
+    }
+
+    return rc;
+}
+
+int gd5d4_z31y_zebra_only_scope_now(void);
+int gd5d4_g10t_entry_fade_frame(unsigned int alpha)
+{
+    int rc = -20;
+    if (alpha != 192U && alpha != 128U && alpha != 64U) return -21;
+    BMP_LOCK(
+        if (gd5d4_layer1_menu_entry_pending &&
+            !gd5d4_z31y_exit_pending && !gd5d4_z31y_menu_active &&
+            !gui_menu_shown() && !gd5d4_z31y_late_handoff_inhibit &&
+            gd5d4_z31y_zebra_only_scope_now())
+        {
+            gd5d4_fad05_alpha_scale_5d4 = alpha;
+            gd5d4_g10t_entry_render = 1;
+            rc = gd5d4_render_histogram_frame();
+            gd5d4_g10t_entry_render = 0;
+        }
+    )
+    return rc;
+}
+
+static int
+gd5d4_render_histogram_frame_serialized(void)
+{
+    int rc = -1;
+
+    int g3_trace =
+        gd5d4_g3_trace_active();
+
+    uint32_t g4_i =
+        0xFFFFFFFF;
+
+    uint32_t enter_ms = 0;
+
+    if (g3_trace)
+    {
+        enter_ms =
+            (uint32_t)get_ms_clock();
+
+        uint32_t i =
+            gd5d4_g4_count;
+
+        if (i < GD5D4_G4_MAX_RENDER_CALLS)
+        {
+            g4_i = i;
+
+            gd5d4_g4_enter_ms[i] =
+                enter_ms;
+
+            gd5d4_g4_lock_ms[i] = 0;
+            gd5d4_g4_render_ret_ms[i] = 0;
+            gd5d4_g4_return_ms[i] = 0;
+
+            gd5d4_g4_gen[i] =
+                gd5d4_z31p_commit_generation;
+
+            gd5d4_g4_gui[i] =
+                (uint32_t)CURRENT_GUI_MODE;
+
+            gd5d4_g4_menu_shown[i] =
+                gui_menu_shown() ? 1U : 0U;
+
+            gd5d4_g4_menu_active[i] =
+                gd5d4_z31y_menu_active
+                    ? 1U
+                    : 0U;
+
+            gd5d4_g4_rc[i] =
+                0xFFFFFFFF;
+
+            gd5d4_g4_begin_done_ms[i] = 0;
+            gd5d4_g4_prep_done_ms[i] = 0;
+            gd5d4_g4_scan_done_ms[i] = 0;
+            gd5d4_g4_pre_exec_ms[i] = 0;
+            gd5d4_g4_post_exec_ms[i] = 0;
+
+            gd5d4_g4_full_clear[i] = 0;
+            gd5d4_g4_refined_cells[i] = 0;
+            gd5d4_g4_changed_cells[i] = 0;
+            gd5d4_g4_changed_pairs[i] = 0;
+            gd5d4_g4_rearm_calls[i] = 0;
+            gd5d4_g4_rearm_ms[i] = 0;
+
+            for (
+                int b = 0;
+                b < (int)GD5D4_G4_SCAN_BANDS;
+                b++
+            )
+            {
+                gd5d4_g4_scan_band_ms[i][b] = 0;
+            }
+
+            gd5d4_g4_sync0_ms[i] = 0;
+            gd5d4_g4_sync1_ms[i] = 0;
+            gd5d4_g4_ximr_ms[i] = 0;
+
+            gd5d4_g4_count =
+                i + 1;
+        }
+        else
+        {
+            gd5d4_g4_dropped++;
+        }
+
+        /*
+         * Preserve G3 first-event semantics.
+         */
+        if (!gd5d4_g3_serial_enter_ms)
+            gd5d4_g3_serial_enter_ms =
+                enter_ms;
+    }
+
+    int g10g_i = -1;
+    uint32_t g10g_request = 0;
+    if (gd5d4_g10m_capture())
+        g10g_request = (uint32_t)get_ms_clock();
+    int g10e_sample = gd5d4_z31y_exit_pending &&
+        gd5d4_z31y_exit_fade_step == 1 && !gd5d4_g10e_phase[4];
+    if (g10e_sample)
+    {
+        gd5d4_g10e_attempts++;
+        if (!gd5d4_g10e_phase[0])
+            gd5d4_g10e_phase[0] = (uint32_t)get_ms_clock();
+    }
+    BMP_LOCK(
+        /* First exit attempts remain unsampled. Post rows are >=90ms
+         * apart, so gaps in these records do not imply renderer stalls. */
+        if (g10g_request && gd5d4_g10m_capture() &&
+            (gd5d4_z31y_exit_pending || !gd5d4_g10p_sample_ms ||
+             (uint32_t)(g10g_request - gd5d4_g10p_sample_ms) >=
+                 GD5D4_G10P_SAMPLE_MS))
+        {
+            if (gd5d4_g10g_count < GD5D4_G10G_MAX)
+            {
+                gd5d4_g10p_sample_ms = g10g_request;
+                g10g_i = (int)gd5d4_g10g_count++;
+                memset((void *)&gd5d4_g10g_rows[g10g_i], 0,
+                    sizeof(gd5d4_g10g_rows[g10g_i]));
+                gd5d4_g10g_rows[g10g_i].step = gd5d4_z31y_exit_fade_step;
+                gd5d4_g10g_rows[g10g_i].request = g10g_request;
+                gd5d4_g10g_rows[g10g_i].lock = (uint32_t)get_ms_clock();
+                gd5d4_g10g_rows[g10g_i].rc = 0x7fffffffU;
+                gd5d4_g10g_active = g10g_i;
+            }
+            else
+                gd5d4_g10g_dropped++;
+        }
+        if (g10e_sample && !gd5d4_g10e_phase[1])
+            gd5d4_g10e_phase[1] = (uint32_t)get_ms_clock();
+        uint32_t lock_ms = 0;
+
+        if (g3_trace)
+        {
+            lock_ms =
+                (uint32_t)get_ms_clock();
+
+            if (g4_i != 0xFFFFFFFF)
+                gd5d4_g4_lock_ms[g4_i] =
+                    lock_ms;
+
+            if (!gd5d4_g3_serial_lock_ms)
+                gd5d4_g3_serial_lock_ms =
+                    lock_ms;
+        }
+
+        if (g4_i != 0xFFFFFFFF)
+            gd5d4_g4_active_index =
+                g4_i;
+
+        rc =
+            gd5d4_render_histogram_frame();
+        if (g10g_i >= 0)
+        {
+            gd5d4_g10g_rows[g10g_i].render_ret = (uint32_t)get_ms_clock();
+            gd5d4_g10g_rows[g10g_i].rc = (uint32_t)rc;
+        }
+        gd5d4_g10j_stamp(22, (uint32_t)rc);
+        gd5d4_g10g_active = -1;
+
+        gd5d4_g4_active_index =
+            0xFFFFFFFFU;
+
+        if (g3_trace)
+        {
+            uint32_t render_ret_ms =
+                (uint32_t)get_ms_clock();
+
+            if (g4_i != 0xFFFFFFFF)
+            {
+                gd5d4_g4_render_ret_ms[g4_i] =
+                    render_ret_ms;
+
+                gd5d4_g4_rc[g4_i] =
+                    (uint32_t)rc;
+            }
+
+            if (!gd5d4_g3_render_return_ms)
+            {
+                gd5d4_g3_render_return_ms =
+                    render_ret_ms;
+
+                gd5d4_g3_serial_rc =
+                    (uint32_t)rc;
+            }
+        }
+    )
+
+    if (g3_trace)
+    {
+        uint32_t return_ms =
+            (uint32_t)get_ms_clock();
+
+        if (g4_i != 0xFFFFFFFF)
+            gd5d4_g4_return_ms[g4_i] =
+                return_ms;
+
+        if (!gd5d4_g3_serial_return_ms)
+            gd5d4_g3_serial_return_ms =
+                return_ms;
+    }
+
+    if (g10g_i >= 0)
+        gd5d4_g10g_rows[g10g_i].ret = (uint32_t)get_ms_clock();
+
+    return rc;
+}
+
+
+
+/*
+ * GD-D6-ZEBRA31Y-G6B-PARALLEL-BACKBUFFER
+ *
+ * Instantaneous, read-only query used by menu.c.
+ *
+ * This mirrors the strict Zebra-only ENTRY scope but evaluates
+ * the synchronous DELETE-owned entry_pending flag directly.
+ *
+ * No lifecycle state is changed here.
+ */
+int
+gd5d4_z31y_zebra_only_scope_now(void)
+{
+    extern struct dialog *LiveViewApp_dialog;
+
+    return
+        lv_5d4 &&
+        DISPLAY_IS_ON &&
+        lv_disp_mode == 0 &&
+        !lv_paused &&
+        LiveViewApp_dialog &&
+        test147_5d4_gdraw_active &&
+        (global_draw & 1) &&
+        (zebra_draw || hist_draw || waveform_draw || gd5d4_focus_scope() || gd5d4_live_gnd_scope()) &&
+        (!zebra_draw || zebra_colorspace == 0 || gd5d4_g12a_rgb_only()) &&
+        (
+            CURRENT_GUI_MODE == 0 ||
+            CURRENT_GUI_MODE == 0x4A
+        );
+}
+
+
+/* GHOST11C: eligibility at menu CLOSE, independent of backend ownership.
+ * A feature enabled inside ML must fade on its first appearance in LV.
+ */
+int gd5d4_g11c_exit_scope_now(void)
+{
+    extern struct dialog *LiveViewApp_dialog;
+    return lv_5d4 && DISPLAY_IS_ON && lv_disp_mode == 0 && !lv_paused &&
+        LiveViewApp_dialog && (global_draw & 1) &&
+        (zebra_draw || hist_draw || waveform_draw || gd5d4_focus_scope() || gd5d4_live_gnd_scope()) &&
+        (!zebra_draw || zebra_colorspace == 0 || gd5d4_g12a_rgb_only());
+}
+
+/* No feature means no future render can complete the fade.
+ * Release only in safe ordinary LV, after successful physical cleanup.
+ * Recheck configuration/ownership under the existing recursive BMP lock.
+ */
+static void gd5d4_g11c_finish_empty_exit(int safe_lv)
+{
+    if (!safe_lv || !gd5d4_z31y_exit_pending ||
+        ((global_draw & 1) && (zebra_draw || hist_draw || waveform_draw || gd5d4_focus_scope() || gd5d4_live_gnd_scope())))
+        return;
+    BMP_LOCK(
+        if (gd5d4_z31y_exit_pending && !gd5d4_layer1_menu_entry_pending &&
+            !gd5d4_z31y_menu_active && !gui_menu_shown() && CURRENT_GUI_MODE == 0 &&
+            (!(global_draw & 1) || !(zebra_draw || hist_draw || waveform_draw || gd5d4_focus_scope() || gd5d4_live_gnd_scope())))
+        {
+            int rc = test26e_5d4_gdraw_clear_both_keepalive();
+            if (rc == 0)
+            {
+                gd5d4_z19_reset = 1;
+                gd5d4_fad05_alpha_scale_5d4 = 255U;
+                gd5d4_z31y_exit_fade_step = 0;
+                gd5d4_z31y_exit_buffers_cleared = 0;
+                gd5d4_g10c_fade_rc = 0;
+                gd5d4_g10c_release_ms = (uint32_t)get_ms_clock();
+                gd5d4_g10m_post_ms = gd5d4_g10c_release_ms;
+                gd5d4_z31y_exit_pending = 0;
+            }
+        }
+    )
+}
+
+int
+gd5d4_z31y_entry_scope_now(void)
+{
+    return
+        gd5d4_layer1_menu_entry_pending &&
+        gd5d4_z31y_zebra_only_scope_now();
+}
+
+
+/* GHOST11I: original INFO is forwarded once after a clean-LV fade.
+ * Scope: idle Luma alone, no recording. No synthetic key or ML latch.
+ */
+static int gd5d4_g11i_feature_scope(void)
+{
+    if (gd5d4_live_gnd_scope()) return 1;
+
+    /* FOCUS05: restore shared INFO fade per latest hardware preference. */
+    if (gd5d4_focus_scope()) return 1;
+    if (hist_draw && hist_type >= 2) return 0;
+    if (waveform_draw) return !zebra_draw || zebra_colorspace == 0 || WAVEFORM_FULLSCREEN;
+    if (hist_draw) return !zebra_draw || zebra_colorspace == 0;
+    return zebra_draw && (zebra_colorspace == 0 || zebra_colorspace == 1);
+}
+
+static int gd5d4_g11i_info_scope(void)
+{
+    extern struct dialog *LiveViewApp_dialog;
+    return lv_5d4 && DISPLAY_IS_ON && !lv_paused && !RECORDING &&
+        LV_OVERLAYS_MODE == LV_OVERLAYS_MODE_CLEAN &&
+        CURRENT_GUI_MODE == 0 && gui_state == GUISTATE_IDLE &&
+        LiveViewApp_dialog && job_state_ready_to_take_pic() &&
+        !gui_menu_shown() && !gd5d4_z31y_menu_active &&
+        !gd5d4_layer1_menu_entry_pending && !gd5d4_z31y_exit_pending &&
+        (global_draw & 1) && gd5d4_g11i_feature_scope();
+}
+
+static int gd5d4_g11i_info_frame(unsigned int alpha, int first)
+{
+    int rc = -22;
+    BMP_LOCK(
+        if (gd5d4_g11i_info_scope())
+        {
+            gd5d4_g11i_info_render = first ? 1 : 2;
+            gd5d4_fad05_alpha_scale_5d4 = alpha;
+            /* GRAPHS15: retain Luma surface classifications between INFO
+             * levels; alpha repaint handles unchanged nontransparent cells.
+             * First/reacquire frames and other scopes keep full invalidation.
+             */
+            if (!zebra_draw || zebra_colorspace != 0 || first ||
+                !test147_5d4_gdraw_active)
+                gd5d4_z19_reset = 1;
+            rc = gd5d4_render_histogram_frame();
+            if (rc != 0) gd5d4_z19_reset = 1;
+            gd5d4_g11i_info_render = 0;
+            gd5d4_fad05_alpha_scale_5d4 = 255U;
+        }
+    )
+    return rc;
+}
+
+/* GRAPHS04: explicit INFO after rejected DELETE exports RAM evidence.
+ * No periodic FIO or latch recovery. Usable even when ML cannot open.
+ */
+static uint32_t gd5d4_g06_abort_ms;
+/* GRAPHS06: only a retired LV host may cancel an abandoned entry.
+ * No timeout-based release while Canon LV/menu ownership is unresolved.
+ */
+static int gd5d4_g06_abandoned_entry_scope(void)
+{
+    extern struct dialog *LiveViewApp_dialog;
+    return gd5d4_layer1_menu_entry_pending && gd5d4_z31y_late_handoff_inhibit &&
+        !lv_5d4 && !LiveViewApp_dialog && DISPLAY_IS_ON &&
+        !gui_menu_shown() && !gd5d4_z31y_menu_active &&
+        !test147_5d4_gdraw_active && !gd5d4_z31y_exit_pending &&
+        gui_state == GUISTATE_IDLE && CURRENT_GUI_MODE == 0;
+}
+static int gd5d4_g06_abort_abandoned_entry(void)
+{
+    int done = 0;
+    BMP_LOCK(
+        if (gd5d4_g06_abandoned_entry_scope())
+        {
+            gd5d4_z31y_transition_bridge_active = 0;
+            gd5d4_z19_reset = 1;
+            gd5d4_z31y_late_handoff_inhibit = 0;
+            gd5d4_layer1_menu_entry_pending = 0;
+            gd5d4_g06_abort_ms = (uint32_t)get_ms_clock();
+            done = 1;
+        }
+    )
+    return done;
+}
+
+/* FOCUS03: cancellation authority comes from completed menu_close,
+ * not elapsed time or a temporarily hidden Canon host. Bind it to this entry.
+ */
+static uint32_t gd5d4_focus_closed_entry_run;
+void gd5d4_focus_menu_close_complete(void)
+{
+    if (gd5d4_focus_scope() && gd5d4_layer1_menu_entry_pending &&
+        gd5d4_g1_session && gd5d4_g1_menu_shown_ms &&
+        !gd5d4_g1_menu_active_ms && !gui_menu_shown())
+        gd5d4_focus_closed_entry_run = gd5d4_g1_run;
+}
+static int gd5d4_focus_closed_entry_scope(void)
+{
+    extern struct dialog *LiveViewApp_dialog;
+    return gd5d4_focus_scope() && gd5d4_focus_closed_entry_run &&
+        gd5d4_focus_closed_entry_run == gd5d4_g1_run &&
+        gd5d4_layer1_menu_entry_pending && gd5d4_z31y_late_handoff_inhibit &&
+        lv_5d4 && LiveViewApp_dialog && DISPLAY_IS_ON && !lv_paused &&
+        lv_disp_mode == 0 && !PLAY_OR_QR_MODE && job_state_ready_to_take_pic() &&
+        !gui_menu_shown() && !gd5d4_z31y_menu_active &&
+        !test147_5d4_gdraw_active && !gd5d4_z31y_exit_pending &&
+        gui_state == GUISTATE_IDLE && CURRENT_GUI_MODE == 0;
+}
+static int gd5d4_focus_cancel_closed_entry(void)
+{
+    int done = 0;
+    BMP_LOCK(
+        if (gd5d4_focus_closed_entry_scope()) {
+            gd5d4_z31y_transition_bridge_active = 0;
+            gd5d4_z19_reset = 1;
+            gd5d4_fad05_alpha_scale_5d4 = 255U;
+            gd5d4_z31y_late_handoff_inhibit = 0;
+            gd5d4_layer1_menu_entry_pending = 0;
+            gd5d4_focus_closed_entry_run = 0;
+            gd5d4_g06_abort_ms = (uint32_t)get_ms_clock();
+            done = 1;
+        }
+    )
+    return done;
+}
+
+static void gd5d4_g04_export_rejection(void)
+{
+    if (!GD5D4_G10R_DIAG_FIO) return;
+
+    uint32_t seq = gd5d4_g10q_seq;
+    if (!seq || (seq & 1U) || seq == gd5d4_g10q_dump_seq || gui_menu_shown()) return;
+    struct gd5d4_g10q_snapshot d = gd5d4_g10q_last;
+    if ((d.stage != 2U && d.stage != 3U) || seq != gd5d4_g10q_seq) return;
+    /* GRAPHS07: copy bounded scalar milestones before any FIO.
+     * IRQ masking covers only RAM reads; no lock wait, allocation or I/O.
+     * Zero timestamps / FFFFFFFF return remain explicitly unknown.
+     */
+    uint32_t old_irq = cli();
+    uint32_t phase[] = {
+        gd5d4_g1_run, gd5d4_g1_session, gd5d4_g1_entry_ms,
+        gd5d4_g1_raw4a_pre_ms, gd5d4_g1_raw4a_post_ms,
+        gd5d4_g1_gui4a_seen_ms, gd5d4_g1_gs_gen_changed_ms,
+        gd5d4_g1_gs_busy_zero_ms, gd5d4_g1_gs_handoff_ms,
+        gd5d4_g1_mode4a_ms, gd5d4_g1_menu_shown_ms,
+        gd5d4_g1_menu_active_ms, gd5d4_g1_exit_ms,
+        gd5d4_g3_menu_wait_ms, gd5d4_g3_menu_lock_ms,
+        gd5d4_g3_menu_publish_return_ms, gd5d4_g3_menu_publish_rc,
+        gd5d4_g3_menu_unlock_ms, gd5d4_g06_abort_ms
+    };
+    sei(old_irq);
+    if (seq != gd5d4_g10q_seq) return;
+    FILE *f = FIO_CreateFileOrAppend("ML/LOGS/G04BLOCK.TXT");
+    if (!f) return;
+    my_fprintf(f, "GRAPHS04 ms=%08x stage=%08x flags=%08x gui=%08x state=%08x worker=%08x owned=%08x gen=%08x ready=%08x active=%08x job=%08x step=%08x alpha=%08x clear=%08x now=%08x\n",
+        d.ms, d.stage, d.flags, d.gui, d.gui_state, d.worker_ms, d.worker_flags,
+        d.gen, d.ready, d.active, d.job_ready, gd5d4_z31y_exit_fade_step,
+        gd5d4_fad05_alpha_scale_5d4, gd5d4_z31y_exit_buffers_cleared, (uint32_t)get_ms_clock());
+    my_fprintf(f, "G06 entry_lock=%08x publish=%08x publish_rc=%08x unlock=%08x abort=%08x\n",
+        phase[14], phase[15], phase[16], phase[17], phase[18]);
+    my_fprintf(f, "G07 run=%08x session=%08x entry=%08x rawpre=%08x rawpost=%08x seen4a=%08x genchange=%08x busy0=%08x handoff=%08x\n",
+        phase[0], phase[1], phase[2], phase[3], phase[4], phase[5], phase[6], phase[7], phase[8]);
+    my_fprintf(f, "G07 mode4a=%08x shown=%08x active=%08x exit=%08x wait=%08x\n",
+        phase[9], phase[10], phase[11], phase[12], phase[13]);
+    FIO_CloseFile(f);
+    gd5d4_g10q_dump_seq = seq;
+}
+
+void gd5d4_g11i_before_canon_info(struct event *event)
+{
+    if (event->param != BGMT_INFO || IS_FAKE(event)) return;
+    gd5d4_g04_export_rejection();
+    if (gd5d4_g11i_info_busy) return;
+    int started = 0;
+    BMP_LOCK(
+        if (!gd5d4_g11i_info_busy && gd5d4_g11i_info_scope() && test147_5d4_gdraw_active)
+        {
+            gd5d4_g11i_info_busy = 1;
+            gd5d4_g11i_info_return_pending = 0;
+            started = 1;
+        }
+    )
+    if (!started) return;
+    for (unsigned int step = 0; step < 3; step++)
+    {
+        if (gd5d4_g11i_info_frame(192U - step * 64U, step == 0) != 0) break;
+        msleep(10);
+    }
+    BMP_LOCK(
+        if (gd5d4_g11i_info_scope() && test26e_5d4_gdraw_clear_both_keepalive() == 0)
+        {
+            test147_5d4_gdraw_disable();
+            gd5d4_g11i_info_return_pending = 1;
+            gd5d4_g11i_info_wait_ms = (uint32_t)get_ms_clock();
+        }
+        else gd5d4_g11i_info_busy = 0;
+        gd5d4_z19_reset = 1;
+        gd5d4_fad05_alpha_scale_5d4 = 255U;
+    )
+}
+
+static int gd5d4_g11i_info_fade_in(void)
+{
+    int rc = -22;
+    BMP_LOCK( gd5d4_g11i_info_busy = 1; )
+    for (unsigned int step = 0; step < 4; step++)
+    {
+        /* GRAPHS12: all return frames use READY; first=1 is retained
+         * only by the unchanged INFO fade-out caller.
+         */
+        rc = gd5d4_g11i_info_frame(step == 3 ? 255U : (step + 1U) * 64U, 0);
+        if (rc != 0) { gd5d4_z19_reset = 1; break; }
+        if (step != 3) msleep(10);
+    }
+    BMP_LOCK(
+        gd5d4_g11i_info_return_pending = 0;
+        gd5d4_g11i_info_busy = 0;
+    )
+    return rc;
+}
+
+static void
+gd5d4_gdraw_task(void *unused)
+{
+    int lv_stable = 0;
+    int nonlv_stable = 0;
+    int gdraw_owned = 0;
+
+    int gd5d4_z26e_exit_clear_done = 0;
+    uint32_t gd5d4_z26e_hs_reassert_ms = 0;
+
+    msleep(1000);
+
+    /*
+     * Z31P-R2:
+     * binary event semaphore, initially locked.
+     *
+     * Canon callback gives it;
+     * this task is the only consumer.
+     */
+    if (!gd5d4_z31p_sem_valid())
+    {
+        gd5d4_z31p_commit_sem =
+            create_named_semaphore(
+                "5d4_zebra_commit",
+                SEM_CREATE_LOCKED
+            );
+    }
+
+    TASK_LOOP
+    {
+        gd5d4_g10q_worker_ms = (uint32_t)get_ms_clock();
+        gd5d4_g10q_worker_flags = gdraw_owned ? 1U : 0U;
+        gd5d4_g10q_dump_if_quiet();
+        gd5d4_g10j_stamp(1, gd5d4_z31p_commit_generation);
+        extern struct dialog *LiveViewApp_dialog;
+
+        /* FOCUS04: native INFO still drives ordinary ownership retirement.
+         * Refresh its cache even though standalone Focus has no INFO fade.
+         */
+        if (gd5d4_focus_scope())
+            lv_disp_mode = LV_OVERLAYS_MODE != LV_OVERLAYS_MODE_CLEAN;
+
+        /* FOCUS03: a completed close explicitly retired this unpublished
+         * entry. Recheck safe ordinary LV under BMP_LOCK before cancellation.
+         */
+        if (gd5d4_focus_cancel_closed_entry()) {
+            gdraw_owned = 0;
+            lv_stable = nonlv_stable = 0;
+            continue;
+        }
+
+        /* GRAPHS06: two stable non-LV observations after physical host
+         * retirement. Recheck under BMP_LOCK; never free a live entry.
+         */
+        if (gd5d4_g06_abandoned_entry_scope())
+        {
+            if (++nonlv_stable >= 2 && gd5d4_g06_abort_abandoned_entry())
+            {
+                gdraw_owned = 0;
+                lv_stable = nonlv_stable = 0;
+            }
+            msleep(100);
+            continue;
+        }
+        if (gd5d4_layer1_menu_entry_pending) nonlv_stable = 0;
+
+
+        /* While INFO is tracked, synchronize the same Canon-mode mapping
+         * used by get_global_draw; do not consume return-pending on stale
+         * clean-LV cache immediately after the native mode changes. */
+        if (gd5d4_g11i_info_busy || gd5d4_g11i_info_return_pending)
+            lv_disp_mode = LV_OVERLAYS_MODE != LV_OVERLAYS_MODE_CLEAN;
+
+        /* Keep ordinary publication quiet until original INFO reaches Canon.
+         * Recover after 80ms if configured Canon cycling stays in clean LV. */
+        if (gd5d4_g11i_info_busy)
+        {
+            if (gd5d4_g11i_info_return_pending &&
+                (LV_OVERLAYS_MODE != LV_OVERLAYS_MODE_CLEAN ||
+                 (uint32_t)get_ms_clock() - gd5d4_g11i_info_wait_ms >= 80U ||
+                 !lv_5d4 || gui_menu_shown() || gd5d4_layer1_menu_entry_pending))
+            {
+                gd5d4_g11i_info_busy = 0;
+                gdraw_owned = 0;
+                gd5d4_z19_reset = 1;
+            }
+            else { msleep(2); continue; }
+        }
+        if (!lv_5d4 || !(global_draw & 1) || !gd5d4_g11i_feature_scope() ||
+            gui_menu_shown() || gd5d4_z31y_menu_active ||
+            gd5d4_layer1_menu_entry_pending || gd5d4_z31y_exit_pending)
+            gd5d4_g11i_info_return_pending = 0;
+
+        /*
+         * menu_shown is now authoritative: the asynchronous
+         * transition has committed and Histogram may relinquish
+         * the entry guard. safe_lv remains false while menu is up.
+         */
+        if (
+            gd5d4_layer1_menu_entry_pending &&
+            gui_menu_shown() &&
+            gd5d4_z31y_menu_active
+        )
+        {
+            /*
+             * Z29B:
+             * ML menu now owns layer1 and may overwrite either
+             * dedicated RGBA surface.
+             */
+            /*
+             * GHOST09A:
+             * normal release now happens synchronously from the
+             * successful menu present. Keep this polling path only
+             * as a defensive fallback.
+             */
+            gd5d4_z31y_menu_entry_committed();
+        }
+
+        /*
+         * GD-D6-ZEBRA27D:
+         *
+         * Small Waveform is supported by the dedicated 5D4 backend.
+         * Large/Fullscreen are not yet integrated into that backend.
+         *
+         * Keep those modes entirely on the legacy overlay lifecycle
+         * rather than allowing two independent owners of layer1.
+         */
+#ifdef FEATURE_WAVEFORM
+        /*
+         * Z27K-A:
+         * Small, Large and Fullscreen Waveform are now all owned
+         * by the dedicated 5D4 layer1 backend.
+         */
+        int gd5d4_waveform_legacy_mode = 0;
+#else
+        int gd5d4_waveform_legacy_mode = 0;
+#endif
+
+        int safe_lv =
+            lv_5d4 &&
+            DISPLAY_IS_ON &&
+            lv_disp_mode == 0 &&
+            !lv_paused &&
+            !gui_menu_shown() &&
+            !gd5d4_z31y_menu_active &&
+            !gd5d4_layer1_menu_entry_pending &&
+            !gd5d4_waveform_legacy_mode &&
+            gui_state == GUISTATE_IDLE &&
+            CURRENT_GUI_MODE == 0 &&
+            LiveViewApp_dialog &&
+            job_state_ready_to_take_pic();
+
+        gd5d4_g10q_worker_flags = (gdraw_owned ? 1U : 0U) | (safe_lv ? 2U : 0U);
+        gd5d4_g11c_finish_empty_exit(safe_lv);
+
+        /*
+         * GHOST10C:
+         * first observation of fully ordinary post-menu LiveView.
+         */
+        if (
+            safe_lv &&
+            gd5d4_g10c_exit_arm_ms &&
+            !gd5d4_g10c_safe_lv_ms
+        )
+        {
+            gd5d4_g10c_safe_lv_ms =
+                (uint32_t)get_ms_clock();
+        }
+
+        /*
+         * G1 dump is deliberately deferred until ordinary LiveView
+         * has become safe again after ML-menu exit.
+         */
+    gd5d4_g10j_stamp(2, (uint32_t)safe_lv);
+    gd5d4_g10j_stamp(3, 0);
+        /* GHOST10K: preserve G1 evidence, defer its FIO until EXIT completes. */
+        gd5d4_g1_dump_if_stable(
+            safe_lv && !gd5d4_z31y_exit_pending && !gd5d4_g10m_window_active()
+        );
+    gd5d4_g10j_stamp(4, 0);
+
+    gd5d4_g10j_stamp(5, 0);
+        gd5d4_g10c_dump_exit_diag_if_complete(
+            safe_lv && !gd5d4_g10m_window_active()
+        );
+    gd5d4_g10j_stamp(6, 0);
+
+
+        /*
+         * Z31Y-F1 — transition bridge.
+         *
+         * Scope is intentionally strict:
+         * Zebra-only LiveView, dedicated layer1 already active,
+         * and Canon GUI mode either normal LV (0) or invisible
+         * ML-menu host (0x4A).
+         */
+        int gd5d4_z31y_zebra_only_scope =
+            lv_5d4 &&
+            DISPLAY_IS_ON &&
+            lv_disp_mode == 0 &&
+            !lv_paused &&
+            LiveViewApp_dialog &&
+            (global_draw & 1) &&
+            (zebra_draw || hist_draw || waveform_draw || gd5d4_focus_scope() || gd5d4_live_gnd_scope()) &&
+            (!zebra_draw || zebra_colorspace == 0 || gd5d4_g12a_rgb_only());
+
+        int gd5d4_z31y_entry_bridge =
+            gd5d4_z31y_zebra_only_scope &&
+            gd5d4_layer1_menu_entry_pending &&
+            !gd5d4_z31y_late_handoff_inhibit &&
+            test147_5d4_gdraw_active &&
+            (
+                CURRENT_GUI_MODE == 0 ||
+                CURRENT_GUI_MODE == 0x4A
+            );
+
+        /*
+         * Z31Y-F2:
+         *
+         * Bridge ENTRY only.
+         *
+         * Exit deliberately returns to the original ownership
+         * lifecycle; zebra.c does not render across 0x4A -> 0.
+         */
+        gd5d4_z31y_transition_bridge_active =
+            gd5d4_z31y_entry_bridge;
+
+
+        /*
+         * Z31Y-B first hardware scope:
+         * Zebra-only LiveView ML menu, host 0x4A.
+         */
+        int gd5d4_z31y_menu_live =
+            lv_5d4 &&
+            DISPLAY_IS_ON &&
+            lv_disp_mode == 0 &&
+            !lv_paused &&
+            gui_menu_shown() &&
+            gd5d4_z31y_menu_active &&
+            CURRENT_GUI_MODE == 0x4A &&
+            LiveViewApp_dialog &&
+            (global_draw & 1) &&
+            zebra_draw && zebra_colorspace == 0 &&
+            !hist_draw && !waveform_draw;
+
+        /*
+         * Z31Y-F2 — restore legacy exit ownership.
+         *
+         * As soon as ML menu visibility drops:
+         *
+         * - stop all Z31Y menu-live rendering;
+         * - invalidate Zebra logical state;
+         * - relinquish Zebra ownership;
+         * - DO NOT clear/disable layer1 here.
+         *
+         * The established menu.c close lifecycle owns the physical
+         * layer1 -> Canon handoff.
+         */
+        if (
+            !gui_menu_shown() &&
+            (
+                gd5d4_z31y_menu_active ||
+                (
+                    gd5d4_z31y_exit_pending &&
+                    gd5d4_z31y_exit_fade_step == 0
+                )
+            )
+        )
+        {
+            /*
+             * G1: mark ML-menu exit in RAM.
+             * F2 ownership behavior below is unchanged.
+             */
+            if (gd5d4_z31y_menu_active)
+                gd5d4_g1_mark_exit();
+
+            /*
+             * GHOST09A / GHOST10A:
+             * ML is now logically gone.
+             *
+             * Do not publish anything here. The established
+             * menu.c Q#2/layer cleanup remains authoritative.
+             *
+             * Simply prepare the FIRST future safe-LV Zebra
+             * render to be born at 25% opacity.
+             */
+            if (
+                gd5d4_z31y_exit_pending &&
+                gd5d4_z31y_exit_fade_step == 0
+            )
+            {
+                /*
+                 * GHOST10A:
+                 * transaction start cannot be missed anymore.
+                 */
+                if (!gd5d4_g10c_menu_drop_ms)
+                {
+                    gd5d4_g10c_menu_drop_ms =
+                        (uint32_t)get_ms_clock();
+                }
+
+                gd5d4_z31y_exit_fade_step = 1;
+                gd5d4_z31y_exit_buffers_cleared = 0;
+                /* GHOST10U: four fresh successful fade frames64/128/192/255. */
+                gd5d4_fad05_alpha_scale_5d4 = 64U;
+            }
+
+            gd5d4_z31y_menu_active = 0;
+            gd5d4_z31y_transition_bridge_active = 0;
+            gd5d4_z31y_late_handoff_inhibit = 0;
+
+            gd5d4_z19_reset = 1;
+
+            gdraw_owned = 0;
+            lv_stable = 0;
+            nonlv_stable = 0;
+
+            msleep(20);
+            continue;
+        }
+
+        if (
+            !gdraw_owned &&
+            (
+                gd5d4_z31y_menu_live ||
+                gd5d4_z31y_entry_bridge
+            ) &&
+            test147_5d4_gdraw_active
+        )
+        {
+            gdraw_owned = 1;
+            lv_stable = 0;
+            nonlv_stable = 0;
+        }
+
+        if (!gdraw_owned)
+        {
+            if (safe_lv &&
+                !test147_5d4_gdraw_active &&
+                (global_draw & 1) &&
+                (hist_draw || gd5d4_focus_scope() ||
+                 gd5d4_live_gnd_scope() ||
+                 waveform_draw ||
+                 ((zebra_draw && zebra_colorspace == 0) || gd5d4_g12a_rgb_only())))
+            {
+                lv_stable++;
+
+                /*
+                 * GD-D6-ZEBRA24C-FAST-LV-ARM
+                 * GD-D6-ZEBRA25A-SEAMLESS-MENU-HANDOFF
+                 *
+                 * safe_lv is already restrictive: normal LiveView,
+                 * display ON, Canon GUI mode 0, GUI idle and a valid
+                 * LiveView dialog.
+                 *
+                 * Resume on the first stable sample. This removes
+                 * the visible post-ML re-arm gap without changing
+                 * the hardware-tested Q-host teardown timing.
+                 */
+                if (lv_stable >= 1)
+                {
+                    /* Capture EXIT before rendering: L completes its latch
+                     * on this first successful frame, yet must retain K's
+                     * immediate continuation instead of falling into sleep.
+                     */
+                    const int gd5d4_g10l_exit_reacquire =
+                        gd5d4_z31y_exit_pending &&
+                        gd5d4_z31y_exit_fade_step == 1;
+                    const int gd5d4_g11i_info_reacquire =
+                        gd5d4_g11i_info_return_pending && !gd5d4_z31y_exit_pending;
+                    int rc = gd5d4_g11i_info_reacquire
+                        ? gd5d4_g11i_info_fade_in()
+                        : gd5d4_render_histogram_frame_serialized();
+                    if (rc == 0 || (gd5d4_g11i_info_reacquire && test147_5d4_gdraw_active))
+                        gdraw_owned = 1;
+                    if (rc == 0 && gd5d4_g11i_info_reacquire)
+                    { lv_stable = 0; continue; }
+
+                    lv_stable = 0;
+
+                    /* GHOST10K: successful initialized EXIT reacquisition
+                     * resumes the owned commit loop without the generic 100ms
+                     * sleep. Failed renders and ordinary LV retain old timing.
+                     */
+                    /* FOCUS05: after capture retirement, a successful Focus
+                     * reacquire must rejoin the commit loop without the generic
+                     * 100ms sleep. Failed frames/other ordinary scopes retain it.
+                     */
+                    if (rc == 0 && gdraw_owned &&
+                        (gd5d4_g10l_exit_reacquire || gd5d4_focus_scope()))
+                        continue;
+                }
+            }
+            else
+            {
+                lv_stable = 0;
+            }
+        }
+        else
+        {
+            /*
+             * GD-D6-HIST3G:
+             * physical DELETE has already handed layer1 to the
+             * menu lifecycle. Stop all Histogram publication now.
+             *
+             * Do not blank/disable/present anything here.
+             */
+            if (
+                gd5d4_layer1_menu_entry_pending &&
+                !gd5d4_z31y_entry_bridge
+            )
+            {
+                /*
+                 * Z29B:
+                 * invalidate DELTA-CELL state before giving layer1
+                 * to the asynchronous ML-menu transition.
+                 */
+                gd5d4_z19_reset = 1;
+
+                gdraw_owned = 0;
+                lv_stable = 0;
+                nonlv_stable = 0;
+
+                msleep(20);
+                continue;
+            }
+
+            /*
+             * GD-D6-HIST3A-R2:
+             *
+             * ML menu takes ownership of the same dedicated layer1.
+             * Relinquish only our logical ownership here.
+             *
+             * Do NOT blank, present or disable XIMR:
+             * the existing menu lifecycle owns the layer now.
+             */
+            if (
+                gui_menu_shown() &&
+                !gd5d4_z31y_menu_live &&
+                !gd5d4_z31y_entry_bridge
+            )
+            {
+                /*
+                 * Z29B:
+                 * defensive invalidation if menu_shown changed
+                 * before the pending branch observed the handoff.
+                 */
+                gd5d4_z19_reset = 1;
+
+                gdraw_owned = 0;
+                lv_stable = 0;
+                nonlv_stable = 0;
+
+                /*
+                 * GD-D6-ZEBRA25A:
+                 * poll menu-close handoff promptly.
+                 * No rendering is performed while ML owns layer1.
+                 */
+                msleep(20);
+                continue;
+            }
+
+            /*
+             * GD-D6-ZEBRA26J-CANON-OVERLAY-GATING
+             *
+             * Restore the classic Magic Lantern ownership rule:
+             * do not run Global Draw while Canon INFO overlays
+             * occupy LiveView.
+             *
+             * PROP_LV_OUTPUT_TYPE now keeps lv_disp_mode current
+             * on the 5D4.
+             *
+             * Retire both RGBA buffers before disabling layer1 so
+             * Canon can refresh its own level/histogram without
+             * repeated ML XIMR transactions.
+             */
+            if (
+                lv_5d4 &&
+                lv_disp_mode != 0
+            )
+            {
+                test26e_5d4_gdraw_clear_both_keepalive();
+                test147_5d4_gdraw_disable();
+
+                gd5d4_z19_reset = 1;
+                gdraw_owned = 0;
+                lv_stable = 0;
+                nonlv_stable = 0;
+
+                msleep(20);
+                continue;
+            }
+
+            /*
+             * GD-D6-ZEBRA26E-XIMR-REASSERT-CLEAR-BOTH
+             *
+             * LV teardown:
+             * make BOTH dedicated buffers transparent as soon as
+             * the real 5D4 LV flag drops.
+             *
+             * Do not disable XIMR here. The existing host/safe_nonlv
+             * lifecycle below keeps its hardware-tested timing.
+             */
+            if (lv_5d4)
+            {
+                gd5d4_z26e_exit_clear_done = 0;
+            }
+            else if (!gd5d4_z26e_exit_clear_done)
+            {
+                int rc =
+                    test26e_5d4_gdraw_clear_both_keepalive();
+
+                if (rc == 0)
+                {
+                    gd5d4_z19_reset = 1;
+                    gd5d4_z26e_exit_clear_done = 1;
+                }
+            }
+
+            /*
+             * GD-D6-ZEBRA23A-HOST-GUI-RELEASE
+             *
+             * ML menu ownership was handled above and must NOT
+             * disable layer1.
+             *
+             * For Canon-owned display states, however, never leave
+             * the last Zebra RGBA frame visible on layer1.
+             *
+             * This covers:
+             * - photo Quick Review / playback
+             * - Canon menus / Canon GUI takeover
+             * - paused LiveView during the shot transition
+             */
+            if (
+                !gd5d4_z31y_menu_live &&
+                !gd5d4_z31y_entry_bridge &&
+                (
+                    PLAY_OR_QR_MODE ||
+                    lv_paused ||
+                    CURRENT_GUI_MODE != 0 ||
+                    gui_state != GUISTATE_IDLE
+                )
+            )
+            {
+                test147_5d4_gdraw_disable();
+
+                gd5d4_z19_reset = 1;
+                gdraw_owned = 0;
+                lv_stable = 0;
+                nonlv_stable = 0;
+
+                msleep(20);
+                continue;
+            }
+
+            /*
+             * Z26E half-shutter XIMR keepalive.
+             *
+             * Z26D proved that ExpSim, luma accuracy, job state and
+             * ML ownership remain valid while Zebra disappears.
+             *
+             * Re-assert the currently visible layer1 surface at
+             * 50 Hz while half-shutter is physically held.
+             * No buffer swap and no Zebra recomputation are done
+             * by this helper.
+             */
+            if (
+                lv_5d4 &&
+                get_halfshutter_pressed() &&
+                test147_5d4_gdraw_active &&
+                !WAVEFORM_FULLSCREEN
+            )
+            {
+                uint32_t now =
+                    get_ms_clock();
+
+                if (
+                    gd5d4_z26e_hs_reassert_ms == 0 ||
+                    now - gd5d4_z26e_hs_reassert_ms >= 20
+                )
+                {
+                    test26e_5d4_gdraw_reassert_visible();
+
+                    gd5d4_z26e_hs_reassert_ms =
+                        now;
+                }
+            }
+            else
+            {
+                gd5d4_z26e_hs_reassert_ms = 0;
+            }
+
+            /*
+             * GD-D6-HIST3D:
+             * layer1 is already ours and LiveView is still in the
+             * hardware-validated stable state.
+             *
+             * Update at ~10 fps (hardware-validated HIST3F/HIST3G rate).
+             */
+            if (
+                (
+                    safe_lv ||
+                    gd5d4_z31y_menu_live ||
+                    gd5d4_z31y_entry_bridge
+                ) &&
+                (global_draw & 1) &&
+                (hist_draw || gd5d4_focus_scope() ||
+                 gd5d4_live_gnd_scope() ||
+                 waveform_draw ||
+                 ((zebra_draw && zebra_colorspace == 0) || gd5d4_g12a_rgb_only()))
+            )
+            {
+#ifdef FEATURE_ZEBRA
+                /*
+                 * GD-D6-ZEBRA7-BUFEDGE
+                 *
+                 * On 5D4, do not emulate VSYNC with a fixed delay.
+                 * Render Zebra only after Canon's displayed YUV
+                 * buffer address has actually changed.
+                 */
+                if (
+                    gd5d4_g12a_rgb_only() ||
+                    ((zebra_draw && zebra_colorspace == 0 &&
+                      (!hist_draw || hist_type < 2)) ||
+                     (!zebra_draw && (hist_draw || waveform_draw || gd5d4_focus_scope()))) ||
+                    WAVEFORM_FULLSCREEN
+                )
+                {
+                    /*
+                     * GD-D6-ZEBRA20I-READYPIPE
+                     *
+                     * GD-D6-ZEBRA29T-ACTIVE-DIRECT
+                     *
+                     * Trigger directly from changes in Canon's
+                     * ACTIVE/current displayed YUV surface.
+                     *
+                     * Do NOT start from READY and wait for ACTIVE.
+                     * No address-match wait loop is used here.
+                     */
+                    
+                    /*
+                     * GD-D6-ZEBRA31P-R2-COMMIT-DRIVEN-ONESHOT
+                     *
+                     * Stop polling DV_VRAM_ACTIVE as the frame
+                     * boundary.
+                     *
+                     * Instead:
+                     *   Canon READY->ACTIVE commit
+                     *       -> one-shot callback
+                     *       -> generation++
+                     *       -> give_semaphore()
+                     *       -> this worker wakes
+                     *       -> unchanged renderer
+                     *
+                     * The 20 ms timeout is only a lifecycle/safety
+                     * escape so menu/LV transitions are still polled.
+                     * A real commit wakes the task immediately.
+                     */
+                    static uint32_t
+                        gd5d4_z31p_seen_generation = 0;
+
+                    uint32_t generation =
+                        gd5d4_z31p_commit_generation;
+
+                    /*
+                     * A callback may have arrived while this task
+                     * was handling lifecycle state rather than
+                     * waiting on the semaphore.
+                     */
+                    if (
+                        generation !=
+                        gd5d4_z31p_seen_generation
+                    )
+                    {
+                        if (gd5d4_z31p_sem_valid())
+                            take_semaphore_now(
+                                gd5d4_z31p_commit_sem
+                            );
+
+                        gd5d4_z31p_seen_generation =
+                            generation;
+
+                        
+                    gd5d4_z31y_g6e_early_rearm();
+
+                    gd5d4_render_histogram_frame_serialized();
+
+                        continue;
+                    }
+
+                    /*
+                     * Never replace a Canon-owned one-shot.
+                     * If +0x48 is busy, retry from task context.
+                     */
+                    gd5d4_g10j_stamp(7, gd5d4_z31p_commit_generation);
+                    int armed =
+                        gd5d4_z31p_arm_commit_callback();
+                    gd5d4_g10j_stamp(8, (uint32_t)armed);
+
+                    if (
+                        !armed ||
+                        !gd5d4_z31p_sem_valid()
+                    )
+                    {
+                        gd5d4_g10j_stamp(11, 0);
+                        msleep(MIN_MSLEEP);
+                        gd5d4_g10j_stamp(12, 0);
+                        continue;
+                    }
+
+                    /*
+                     * Worker context only.
+                     * Callback context only performs give_semaphore().
+                     */
+                    gd5d4_g10j_stamp(9, gd5d4_z31p_commit_generation);
+                    take_semaphore(
+                        gd5d4_z31p_commit_sem,
+                        20
+                    );
+                    gd5d4_g10j_stamp(10, gd5d4_z31p_commit_generation);
+
+                    generation =
+                        gd5d4_z31p_commit_generation;
+
+                    if (
+                        generation ==
+                        gd5d4_z31p_seen_generation
+                    )
+                    {
+                        continue;
+                    }
+
+                    /*
+                     * If the callback raced with a timeout,
+                     * consume any pending semaphore token before
+                     * the next one-shot is armed.
+                     */
+                    if (gd5d4_z31p_sem_valid())
+                        take_semaphore_now(
+                            gd5d4_z31p_commit_sem
+                        );
+
+                    gd5d4_z31p_seen_generation =
+                        generation;
+
+                    
+                    gd5d4_z31y_g6e_early_rearm();
+
+                    gd5d4_render_histogram_frame_serialized();
+
+                    continue;
+                }
+#endif
+
+                gd5d4_render_histogram_frame_serialized();
+
+#ifdef FEATURE_WAVEFORM
+                msleep(WAVEFORM_FULLSCREEN ? 100 : 50);
+#else
+                msleep(50);
+#endif
+                continue;
+            }
+
+            /*
+             * Do not touch XIMR during the LV->shooting transition.
+             * Release only after ordinary shooting is stable too.
+             */
+            int safe_nonlv =
+                !lv_5d4 &&
+                DISPLAY_IS_ON &&
+                !LiveViewApp_dialog &&
+                gui_state == GUISTATE_IDLE &&
+                CURRENT_GUI_MODE == 0;
+
+            if (safe_nonlv)
+            {
+                nonlv_stable++;
+
+                /*
+                 * GD-D6-ZEBRA24B-FAST-NONLV-RELEASE
+                 *
+                 * safe_nonlv is already restrictive:
+                 * LV is down, Canon display is on, LiveView dialog
+                 * is gone and Canon GUI is idle.
+                 *
+                 * Keep two consecutive stable samples instead of
+                 * the old ten (~200 ms instead of ~1 second).
+                 */
+                if (nonlv_stable >= 2)
+                {
+                    test147_5d4_gdraw_disable();
+
+                    gdraw_owned = 0;
+                    nonlv_stable = 0;
+                }
+            }
+            else
+            {
+                nonlv_stable = 0;
+            }
+        }
+
+        msleep(100);
+    }
+}
+
+/*
+ * GD-D6-ZEBRA31Y-G6D-GDRAW-PRIORITY-ABOVE-MENU
+ *
+ * G6B proved that the final menu present lock is now only a few ms,
+ * yet READY-driven Zebra rendering may still accumulate roughly
+ * 150-170 ms wall time while menu_redraw_task runs at 0x1a.
+ *
+ * G6C lowering menu_redraw_task to 0x20 broke menu operation.
+ *
+ * Keep menu_redraw_task at its original 0x1a and instead raise the
+ * dedicated 5D4 Global Draw worker just above it.
+ *
+ * 5d4_gdraw normally sleeps on READY/commit synchronization, so
+ * this candidate should preempt menu construction only when an
+ * actual Global Draw frame is ready for processing.
+ */
+TASK_CREATE(
+    "5d4_gdraw",
+    gd5d4_gdraw_task,
+    0,
+    0x19,
+    0x3000
+);
+
+#endif
+
+
 // Items which do not need a high FPS, but are CPU intensive
 // histogram, waveform...
 static void
@@ -4263,7 +13597,7 @@ livev_lopriority_task( void* unused )
         #if defined(LV_OVERLAYS_MODE) && defined(CONFIG_COMPOSITOR_DEDICATED_LAYER)
         // Monitor overlays mode and clear screen if needed
         // Existing code counts on Canon to overdraw screen.
-        if( (last_lv_overlays_mode == 3) &&
+        if( (last_lv_overlays_mode == LV_OVERLAYS_MODE_CLEAN) &&
             (LV_OVERLAYS_MODE != last_lv_overlays_mode ) &&
             liveview_display_idle() )
         {
@@ -4296,6 +13630,86 @@ livev_lopriority_task( void* unused )
         #endif
 
         loprio_sleep();
+
+/*
+ * SHOOT05-R21:
+ * Allocate Waveform only from the low-priority task.
+ * This executes before the existing graph refresh
+ * conditions and never inside the READY compositor.
+ */
+#if defined(CONFIG_5D4) && defined(FEATURE_HISTOGRAM) && defined(FEATURE_WAVEFORM) && defined(FEATURE_ZEBRA)
+        if (
+            lv_5d4 &&
+            (global_draw & 1) &&
+            waveform_draw &&
+            waveform_size <= 1 &&
+            !gui_menu_shown()
+        )
+            gd5d4_waveform_cache_ensure_allocated();
+#endif
+
+#if defined(CONFIG_5D4) && defined(FEATURE_HISTOGRAM) && defined(FEATURE_WAVEFORM) && defined(FEATURE_ZEBRA)
+        /*
+         * GD-D6-ZEBRA27F-LOWPRIO-WAVEFORM-CACHE
+         *
+         * The dedicated 5D4 XIMR backend may be active while the
+         * legacy zebra_should_run()/get_global_draw() predicate is
+         * false.
+         *
+         * Refresh Small Waveform analysis here, at low priority,
+         * independently from that legacy gate.
+         *
+         * Publication remains exclusively owned by the READY-driven
+         * direct RGBA Zebra path from Z27E.
+         */
+        if (
+            lv_5d4 &&
+            test147_5d4_gdraw_active &&
+            (global_draw & 1) &&
+            (!zebra_draw || zebra_colorspace == 0) &&
+            !gui_menu_shown()
+        )
+        {
+            /*
+             * Z27H-A:
+             * Histogram + Small Waveform share ONE hist_build().
+             */
+            if (
+                hist_draw &&
+                waveform_draw &&
+                waveform_size <= 1 &&
+                hist_type < 2
+            )
+            {
+                /* GRAPHS05: graph analysis stays preemptible by Zebra. */
+                gd5d4_combined_graph_cache_refresh();
+                continue;
+            }
+
+            if (
+                !hist_draw &&
+                waveform_draw &&
+                waveform_size <= 1
+            )
+            {
+                if (gd5d4_g11_waveform_split_scope())
+                    gd5d4_waveform_cache_refresh();
+                /* Other combinations retain WAVEFORM03 render ownership. */
+                continue;
+            }
+
+            if (
+                hist_draw &&
+                !waveform_draw &&
+                hist_type < 2
+            )
+            {
+                gd5d4_histogram_cache_refresh();
+                continue;
+            }
+        }
+#endif
+
         if (!zebra_should_run())
         {
             if (WAVEFORM_FULLSCREEN && liveview_display_idle() && get_global_draw() && !is_zoom_mode_so_no_zebras() && !gui_menu_shown())
@@ -4527,11 +13941,840 @@ int handle_overlays_playback(struct event * event)
 }
 #endif
 
+
+/* SHOOT05-R24C — read-only diagnostics in ML Debug. */
+#if defined(CONFIG_5D4) && defined(FEATURE_HISTOGRAM) && defined(FEATURE_WAVEFORM)
+
+static int gd5d4_r24c_menu_dummy=0;
+
+static MENU_UPDATE_FUNC(gd5d4_r24c_count_update)
+{
+    MENU_SET_VALUE("%d/%d",
+        (int)gd5d4_r24c_stats.samples,
+        (int)GD5D4_R24C_LIMIT);
+}
+
+static MENU_UPDATE_FUNC(gd5d4_r24c_yuv_update)
+{
+    uint32_t n=gd5d4_r24c_stats.samples;
+    MENU_SET_VALUE("%d / %d us",
+        n ? (int)(gd5d4_r24c_stats.yuv_sum/n) : 0,
+        (int)gd5d4_r24c_stats.yuv_max);
+}
+
+static MENU_UPDATE_FUNC(gd5d4_r24c_wf_update)
+{
+    uint32_t n=gd5d4_r24c_stats.samples;
+    MENU_SET_VALUE("%d / %d us",
+        n ? (int)(gd5d4_r24c_stats.wf_sum/n) : 0,
+        (int)gd5d4_r24c_stats.wf_max);
+}
+
+static MENU_UPDATE_FUNC(gd5d4_r24c_hist_update)
+{
+    uint32_t n=gd5d4_r24c_stats.samples;
+    MENU_SET_VALUE("%d / %d us",
+        n ? (int)(gd5d4_r24c_stats.hist_sum/n) : 0,
+        (int)gd5d4_r24c_stats.hist_max);
+}
+
+static MENU_UPDATE_FUNC(gd5d4_r24c_total_update)
+{
+    uint32_t n=gd5d4_r24c_stats.samples;
+    MENU_SET_VALUE("%d / %d us",
+        n ? (int)(gd5d4_r24c_stats.total_sum/n) : 0,
+        (int)gd5d4_r24c_stats.total_max);
+}
+
+static MENU_UPDATE_FUNC(gd5d4_r24c_interval_update)
+{
+    uint32_t n=gd5d4_r24c_stats.intervals;
+    MENU_SET_VALUE("%d / %d us",
+        n ? (int)(gd5d4_r24c_stats.interval_sum/n) : 0,
+        (int)gd5d4_r24c_stats.interval_max);
+}
+
+static MENU_UPDATE_FUNC(gd5d4_r24c_clock_update)
+{
+    MENU_SET_VALUE("%d us",
+        (int)gd5d4_r24c_stats.clock_us);
+}
+
+static MENU_UPDATE_FUNC(gd5d4_r25b_sleep_update)
+{
+    MENU_SET_VALUE("%d / %d",
+        (int)gd5d4_r25b_sleep33,
+        (int)gd5d4_r25b_sleep200);
+
+    MENU_SET_RINFO("G%d",
+        (int)gd5d4_r25d_gate_mask);
+
+    MENU_SET_WARNING(
+        MENU_WARN_INFO,
+        "R25D gate=%d seen=%d; LV1 5D4=2 DISP4 ACTIVE8 GD16 LEG32",
+        (int)gd5d4_r25d_gate_mask,
+        (int)gd5d4_r25d_gate_seen
+    );
+}
+
+static MENU_UPDATE_FUNC(gd5d4_r26d_debug_update)
+{
+    MENU_SET_VALUE("%d / %d",
+        (int)gd5d4_r26d_fast,
+        (int)gd5d4_r26d_probe);
+
+    MENU_SET_RINFO("M%d",
+        (int)gd5d4_r26d_last_miss);
+
+    MENU_SET_WARNING(MENU_WARN_INFO,
+        "R26D fast=%d probe=%d miss=%d",
+        (int)gd5d4_r26d_fast,
+        (int)gd5d4_r26d_probe,
+        (int)gd5d4_r26d_last_miss);
+}
+
+
+/* SHOOT05-R26R: minimal flight recorder readout. */
+extern int gd5d4_r26r_arm;
+extern volatile unsigned int gd5d4_r26r_count;
+extern volatile unsigned int gd5d4_r26r_type[8];
+extern volatile unsigned int gd5d4_r26r_param[8];
+extern volatile unsigned int gd5d4_r26r_arg[8];
+extern volatile unsigned int gd5d4_r26s_freeze_reason;
+
+static int gd5d4_r26r_age = 0;
+static int gd5d4_r26r_dummy = 0;
+
+static MENU_UPDATE_FUNC(gd5d4_r26r_count_update)
+{
+    MENU_SET_VALUE("N%d F%d",
+        (int)gd5d4_r26r_count,
+        (int)gd5d4_r26s_freeze_reason);
+    MENU_SET_RINFO("A%d", gd5d4_r26r_arm);
+}
+
+static MENU_UPDATE_FUNC(gd5d4_r26r_history_update)
+{
+    unsigned int n = gd5d4_r26r_count;
+    unsigned int age = (unsigned int)gd5d4_r26r_age;
+
+    if (n == 0U || age >= n || age >= 8U)
+    {
+        MENU_SET_VALUE("No event");
+        return;
+    }
+
+    unsigned int slot = (n - 1U - age) & 7U;
+    unsigned int type = gd5d4_r26r_type[slot];
+    unsigned int param = gd5d4_r26r_param[slot];
+    unsigned int arg = gd5d4_r26r_arg[slot];
+
+    MENU_SET_VALUE("-%d T%d P%08X",
+        (int)age, (int)type, param);
+
+    MENU_SET_RINFO("N%d", (int)n);
+
+    MENU_SET_WARNING(MENU_WARN_INFO,
+        "R26S: age=%d type=%d param=%08X arg=%08X",
+        (int)age, (int)type, param, arg);
+}
+
+
+/* R26T: secondary read-only history. */
+extern volatile unsigned int gd5d4_r26t_signal_count;
+extern volatile unsigned int gd5d4_r26t_signal_type[8];
+extern volatile unsigned int gd5d4_r26t_signal_param[8];
+extern volatile unsigned int gd5d4_r26t_signal_arg[8];
+extern volatile unsigned int gd5d4_r26t_noise_count;
+extern volatile unsigned int gd5d4_r26t_noise_arg;
+
+static int gd5d4_r26t_age = 0;
+static int gd5d4_r26t_dummy = 0;
+
+static MENU_UPDATE_FUNC(gd5d4_r26t_signal_update)
+{
+    unsigned int n = gd5d4_r26t_signal_count;
+    unsigned int age = (unsigned int)gd5d4_r26t_age;
+
+    if (!n || age >= n || age >= 8U)
+    {
+        MENU_SET_VALUE("No event");
+        return;
+    }
+
+    unsigned int slot = (n - 1U - age) & 7U;
+
+    MENU_SET_VALUE("-%d T%d P%08X",
+        (int)age,
+        (int)gd5d4_r26t_signal_type[slot],
+        gd5d4_r26t_signal_param[slot]);
+
+    MENU_SET_RINFO("N%d", (int)n);
+}
+
+static MENU_UPDATE_FUNC(gd5d4_r26t_arg_update)
+{
+    unsigned int n = gd5d4_r26t_signal_count;
+    unsigned int age = (unsigned int)gd5d4_r26t_age;
+
+    if (!n || age >= n || age >= 8U)
+    {
+        MENU_SET_VALUE("No event");
+        return;
+    }
+
+    unsigned int slot = (n - 1U - age) & 7U;
+
+    MENU_SET_VALUE("A%08X",
+        gd5d4_r26t_signal_arg[slot]);
+}
+
+static MENU_UPDATE_FUNC(gd5d4_r26t_noise_update)
+{
+    MENU_SET_VALUE("N%d A%08X",
+        (int)gd5d4_r26t_noise_count,
+        gd5d4_r26t_noise_arg);
+}
+
+
+/* R26W: read-only close diagnostics. */
+extern int gd5d4_r26w_arm;
+extern volatile unsigned int gd5d4_r26w_close_count;
+extern volatile unsigned int gd5d4_r26w_mode;
+extern volatile unsigned int gd5d4_r26w_gui_state;
+extern volatile unsigned int gd5d4_r26w_flags;
+extern volatile unsigned int gd5d4_r26w_pollmask;
+extern volatile unsigned int gd5d4_r26w_guard_hits;
+extern volatile unsigned int gd5d4_r26w_last_pollmask;
+extern volatile unsigned int gd5d4_r26w_last_guard;
+
+static int gd5d4_r26w_dummy = 0;
+
+/* R26Y-R2: forward declarations for reset handler. */
+extern volatile unsigned int gd5d4_r26y_origin;
+extern volatile unsigned int gd5d4_r26y_mode;
+extern volatile unsigned int gd5d4_r26y_gui_state;
+extern volatile unsigned int gd5d4_r26y_half;
+extern volatile unsigned int gd5d4_r26y_type;
+extern volatile unsigned int gd5d4_r26y_param;
+extern volatile unsigned int gd5d4_r26y_arg;
+extern volatile unsigned int gd5d4_r26y_fake;
+extern volatile unsigned int gd5d4_r26y_start_ms;
+extern volatile unsigned int gd5d4_r26y_delta_ms;
+
+
+/* R27A diagnostic observer. */
+
+
+/* R27C GUI queue sequence observer. */
+
+/* R27E first-close-request recorder. */
+extern void gd5d4_r27e_reset(void);
+extern volatile unsigned int gd5d4_r27e_first;
+extern volatile unsigned int gd5d4_r27e_last;
+extern volatile unsigned int gd5d4_r27e_count;
+extern volatile unsigned int gd5d4_r27e_first_half;
+extern volatile unsigned int gd5d4_r27e_first_ms;
+extern volatile unsigned int gd5d4_r27e_exec;
+extern volatile unsigned int gd5d4_r27e_exec_first;
+extern volatile unsigned int gd5d4_r27e_exec_last;
+extern volatile unsigned int gd5d4_r27e_exec_count;
+extern volatile unsigned int gd5d4_r27e_exec_ms;
+extern volatile unsigned int gd5d4_r27e_exec_half;
+
+extern void gd5d4_r27c_reset(void);
+extern volatile unsigned int r27c_seen;
+extern volatile unsigned int r27c_c47;
+extern volatile unsigned int r27c_c61;
+extern volatile unsigned int r27c_c4e;
+extern volatile unsigned int r27c_c4f;
+extern volatile unsigned int r27c_c32;
+extern volatile unsigned int r27c_type[4];
+extern volatile unsigned int r27c_param[4];
+extern volatile unsigned int r27c_arg[4];
+extern volatile unsigned int r27c_half[4];
+extern volatile unsigned int r27c_time[4];
+
+/* R27B upstream event diagnostic. */
+extern void gd5d4_r27b_reset(void);
+extern volatile unsigned int r27b_press;
+extern volatile unsigned int r27b_release;
+extern volatile unsigned int r27b_e47;
+extern volatile unsigned int r27b_e61;
+extern volatile unsigned int r27b_t47;
+extern volatile unsigned int r27b_t61;
+extern volatile unsigned int r27b_hs_type;
+extern volatile unsigned int r27b_hs_arg;
+extern volatile unsigned int r27b_hs_fake;
+
+extern void gd5d4_r27a_reset(void);
+extern volatile unsigned int gd5d4_r27a_press;
+extern volatile unsigned int gd5d4_r27a_release;
+extern volatile unsigned int gd5d4_r27a_e47;
+extern volatile unsigned int gd5d4_r27a_e61;
+extern volatile unsigned int gd5d4_r27a_e32;
+extern volatile unsigned int gd5d4_r27a_type;
+extern volatile unsigned int gd5d4_r27a_arg;
+extern volatile unsigned int gd5d4_r27a_fake;
+extern volatile unsigned int gd5d4_r27a_mode;
+extern volatile unsigned int gd5d4_r27a_half;
+extern volatile unsigned int gd5d4_r27a_press_ms;
+
+static MENU_UPDATE_FUNC(gd5d4_r26w_arm_update)
+{
+    static int was_armed = 0;
+
+    if (gd5d4_r26w_arm && !was_armed)
+    {
+        gd5d4_r26w_pollmask = 0;
+        gd5d4_r26w_guard_hits = 0;
+
+        gd5d4_r27e_reset();
+        gd5d4_r27c_reset();
+        gd5d4_r27b_reset();
+        gd5d4_r27a_reset();
+        gd5d4_r26y_origin = 0;
+        gd5d4_r26y_mode = 0;
+        gd5d4_r26y_gui_state = 0;
+        gd5d4_r26y_half = 0;
+        gd5d4_r26y_type = 255;
+        gd5d4_r26y_param = 0;
+        gd5d4_r26y_arg = 0;
+        gd5d4_r26y_fake = 0;
+        gd5d4_r26y_start_ms = 0;
+        gd5d4_r26y_delta_ms = 0;
+    }
+
+    was_armed = gd5d4_r26w_arm;
+
+    MENU_SET_VALUE("%s",
+        gd5d4_r26w_arm ? "ARMED" : "OFF");
+
+    MENU_SET_RINFO("C%d",
+        (int)gd5d4_r26w_close_count);
+}
+
+static MENU_UPDATE_FUNC(gd5d4_r26w_state_update)
+{
+    MENU_SET_VALUE("M%02X G%d",
+        gd5d4_r26w_mode,
+        (int)gd5d4_r26w_gui_state);
+
+    MENU_SET_RINFO("C%d",
+        (int)gd5d4_r26w_close_count);
+}
+
+static MENU_UPDATE_FUNC(gd5d4_r26w_flags_update)
+{
+    MENU_SET_VALUE("F%02X P%02X",
+        gd5d4_r26w_flags,
+        gd5d4_r26w_last_pollmask);
+
+    MENU_SET_RINFO("H%d",
+        (int)gd5d4_r26w_last_guard);
+}
+
+
+static MENU_UPDATE_FUNC(gd5d4_r26y_origin_update)
+{
+    MENU_SET_VALUE("O%d M%02X G%d",
+        (int)gd5d4_r26y_origin,
+        gd5d4_r26y_mode,
+        (int)gd5d4_r26y_gui_state);
+
+    MENU_SET_RINFO("H%d",
+        (int)gd5d4_r26y_half);
+}
+
+static MENU_UPDATE_FUNC(gd5d4_r26y_event_update)
+{
+    MENU_SET_VALUE("T%d P%02X A%02X",
+        (int)gd5d4_r26y_type,
+        gd5d4_r26y_param,
+        gd5d4_r26y_arg);
+
+    MENU_SET_RINFO("K%d",
+        (int)gd5d4_r26y_fake);
+}
+
+static MENU_UPDATE_FUNC(gd5d4_r26y_delta_update)
+{
+    MENU_SET_VALUE("D%d ms",
+        (int)gd5d4_r26y_delta_ms);
+}
+
+
+
+
+
+static MENU_UPDATE_FUNC(gd5d4_r27e_req_update)
+{
+    MENU_SET_VALUE("F%d L%d",
+        (int)gd5d4_r27e_first,
+        (int)gd5d4_r27e_last);
+
+    MENU_SET_RINFO("N%d H%d",
+        (int)gd5d4_r27e_count,
+        (int)gd5d4_r27e_first_half);
+}
+
+static MENU_UPDATE_FUNC(gd5d4_r27e_close_update)
+{
+    if (!gd5d4_r27e_exec)
+    {
+        MENU_SET_VALUE("N/A");
+        return;
+    }
+
+    if (gd5d4_r27e_exec_first)
+    {
+        int delta = (int)(
+            gd5d4_r27e_exec_ms -
+            gd5d4_r27e_first_ms
+        );
+
+        MENU_SET_VALUE("X%d D%+dms",
+            (int)gd5d4_r27e_exec_first,
+            delta);
+    }
+    else
+    {
+        MENU_SET_VALUE("X0 D:N/A");
+    }
+
+    MENU_SET_RINFO("L%d N%d H%d",
+        (int)gd5d4_r27e_exec_last,
+        (int)gd5d4_r27e_exec_count,
+        (int)gd5d4_r27e_exec_half);
+}
+
+static MENU_UPDATE_FUNC(gd5d4_r27c_counts_update)
+{
+    MENU_SET_VALUE("47:%d 61:%d",
+        (int)r27c_c47, (int)r27c_c61);
+    MENU_SET_RINFO("4E:%d 4F:%d",
+        (int)r27c_c4e, (int)r27c_c4f);
+}
+
+static MENU_UPDATE_FUNC(gd5d4_r27c_e0_update)
+{
+    if (r27c_seen <= 0)
+    {
+        MENU_SET_VALUE("N/A");
+        return;
+    }
+
+    MENU_SET_VALUE("T%d P%02X A%02X",
+        (int)r27c_type[0],
+        r27c_param[0],
+        r27c_arg[0]);
+
+    int dt = (int)(
+        r27c_time[0] - r27c_time[0]
+    );
+
+    MENU_SET_RINFO("%+d H%d",
+        dt, (int)r27c_half[0]);
+}
+
+static MENU_UPDATE_FUNC(gd5d4_r27c_e1_update)
+{
+    if (r27c_seen <= 1)
+    {
+        MENU_SET_VALUE("N/A");
+        return;
+    }
+
+    MENU_SET_VALUE("T%d P%02X A%02X",
+        (int)r27c_type[1],
+        r27c_param[1],
+        r27c_arg[1]);
+
+    int dt = (int)(
+        r27c_time[1] - r27c_time[0]
+    );
+
+    MENU_SET_RINFO("%+d H%d",
+        dt, (int)r27c_half[1]);
+}
+
+static MENU_UPDATE_FUNC(gd5d4_r27c_e2_update)
+{
+    if (r27c_seen <= 2)
+    {
+        MENU_SET_VALUE("N/A");
+        return;
+    }
+
+    MENU_SET_VALUE("T%d P%02X A%02X",
+        (int)r27c_type[2],
+        r27c_param[2],
+        r27c_arg[2]);
+
+    int dt = (int)(
+        r27c_time[2] - r27c_time[0]
+    );
+
+    MENU_SET_RINFO("%+d H%d",
+        dt, (int)r27c_half[2]);
+}
+
+static MENU_UPDATE_FUNC(gd5d4_r27c_e3_update)
+{
+    if (r27c_seen <= 3)
+    {
+        MENU_SET_VALUE("N/A");
+        return;
+    }
+
+    MENU_SET_VALUE("T%d P%02X A%02X",
+        (int)r27c_type[3],
+        r27c_param[3],
+        r27c_arg[3]);
+
+    int dt = (int)(
+        r27c_time[3] - r27c_time[0]
+    );
+
+    MENU_SET_RINFO("%+d H%d",
+        dt, (int)r27c_half[3]);
+}
+
+static MENU_UPDATE_FUNC(gd5d4_r27b_hs_update)
+{
+    MENU_SET_VALUE("P%d U%d",
+        (int)r27b_press,
+        (int)r27b_release);
+}
+
+static MENU_UPDATE_FUNC(gd5d4_r27b_mark_update)
+{
+    MENU_SET_VALUE("47:%d 61:%d",
+        (int)r27b_e47,
+        (int)r27b_e61);
+}
+
+static MENU_UPDATE_FUNC(gd5d4_r27b_t47_update)
+{
+    if (r27b_t47 != 0xffffffffU &&
+        gd5d4_r26y_origin)
+    {
+        int delta = (int)(
+            r27b_t47 - gd5d4_r26y_start_ms);
+        MENU_SET_VALUE("%+d ms", delta);
+    }
+    else MENU_SET_VALUE("N/A");
+}
+
+static MENU_UPDATE_FUNC(gd5d4_r27b_t61_update)
+{
+    if (r27b_t61 != 0xffffffffU &&
+        gd5d4_r26y_origin)
+    {
+        int delta = (int)(
+            r27b_t61 - gd5d4_r26y_start_ms);
+        MENU_SET_VALUE("%+d ms", delta);
+    }
+    else MENU_SET_VALUE("N/A");
+}
+
+static MENU_UPDATE_FUNC(gd5d4_r27b_meta_update)
+{
+    MENU_SET_VALUE("T%d A%02X K%d",
+        (int)r27b_hs_type,
+        r27b_hs_arg,
+        (int)r27b_hs_fake);
+}
+
+static MENU_UPDATE_FUNC(gd5d4_r27a_pu_update)
+{
+    MENU_SET_VALUE("P%d U%d",
+        (int)gd5d4_r27a_press,
+        (int)gd5d4_r27a_release);
+}
+
+static MENU_UPDATE_FUNC(gd5d4_r27a_raw_update)
+{
+    MENU_SET_VALUE("47:%d 61:%d",
+        (int)gd5d4_r27a_e47,
+        (int)gd5d4_r27a_e61);
+    MENU_SET_RINFO("32:%d", (int)gd5d4_r27a_e32);
+}
+
+static MENU_UPDATE_FUNC(gd5d4_r27a_event_update)
+{
+    MENU_SET_VALUE("T%d A%02X",
+        (int)gd5d4_r27a_type,
+        gd5d4_r27a_arg);
+    MENU_SET_RINFO("K%d H%d",
+        (int)gd5d4_r27a_fake,
+        (int)gd5d4_r27a_half);
+}
+
+static MENU_UPDATE_FUNC(gd5d4_r27a_lag_update)
+{
+    if (gd5d4_r27a_press && gd5d4_r26y_origin)
+    {
+        int diff = (int)(
+            gd5d4_r27a_press_ms -
+            gd5d4_r26y_start_ms
+        );
+        MENU_SET_VALUE("%+d ms", diff);
+    }
+    else
+    {
+        MENU_SET_VALUE("N/A");
+    }
+}
+
+static struct menu_entry gd5d4_r24c_menus[] =
+{
+
+    {
+        .name="R27C Counts",
+        .priv=&gd5d4_r26w_dummy,
+        .max=0,
+        .update=gd5d4_r27c_counts_update,
+        .help="Half-shutter events before feature handlers."
+    },
+    {
+        .name="R27C Event 1",
+        .priv=&gd5d4_r26w_dummy,
+        .max=0,
+        .update=gd5d4_r27c_e0_update,
+        .help="0x47 and 0x61/0x18 upstream counters."
+    },
+    {
+        .name="R27C Event 2",
+        .priv=&gd5d4_r26w_dummy,
+        .max=0,
+        .update=gd5d4_r27c_e1_update,
+        .help="First 0x47 minus R26Y origin time."
+    },
+    {
+        .name="R27E Request",
+        .priv=&gd5d4_r26w_dummy,
+        .max=0,
+        .update=gd5d4_r27e_req_update,
+        .help="First 0x61/0x18 minus R26Y origin time."
+    },
+    {
+        .name="R27E Close",
+        .priv=&gd5d4_r26w_dummy,
+        .max=0,
+        .update=gd5d4_r27e_close_update,
+        .help="Last half-shutter event type/arg/fake."
+    },
+    {
+        .name="R27A Press",
+        .priv=&gd5d4_r26w_dummy,
+        .max=0,
+        .update=gd5d4_r27a_pu_update,
+        .help="Observed half-shutter press/release events."
+    },
+    {
+        .name="R27A Raw",
+        .priv=&gd5d4_r26w_dummy,
+        .max=0,
+        .update=gd5d4_r27a_raw_update,
+        .help="Observed Canon event markers."
+    },
+    {
+        .name="R27A Event",
+        .priv=&gd5d4_r26w_dummy,
+        .max=0,
+        .update=gd5d4_r27a_event_update,
+        .help="Last half-shutter event metadata."
+    },
+    {
+        .name="R27A Lag",
+        .priv=&gd5d4_r26w_dummy,
+        .max=0,
+        .update=gd5d4_r27a_lag_update,
+        .help="Event vs first closure-origin time."
+    },
+    {
+        .name="R26Y Origin",
+        .priv=&gd5d4_r26w_dummy,
+        .max=0,
+        .update=gd5d4_r26y_origin_update,
+        .help="Origin 1=redraw state, 2=button event."
+    },
+    {
+        .name="R26Y Event",
+        .priv=&gd5d4_r26w_dummy,
+        .max=0,
+        .update=gd5d4_r26y_event_update,
+        .help="Original type, param, arg; K=fake."
+    },
+    {
+        .name="R26Y Delta",
+        .priv=&gd5d4_r26w_dummy,
+        .max=0,
+        .update=gd5d4_r26y_delta_update,
+        .help="Milliseconds from origin to close."
+    },
+    {
+        .name="R26W Arm",
+        .priv=&gd5d4_r26w_arm,
+        .max=1,
+        .update=gd5d4_r26w_arm_update,
+        .help="Capture the next ML menu closure."
+    },
+    {
+        .name="R26W State",
+        .priv=&gd5d4_r26w_dummy,
+        .max=0,
+        .update=gd5d4_r26w_state_update,
+        .help="GUI mode and GUI state at close."
+    },
+    {
+        .name="R26W Flags",
+        .priv=&gd5d4_r26w_dummy,
+        .max=0,
+        .update=gd5d4_r26w_flags_update,
+        .help="Close flags, poll reason, host guard."
+    },
+    {
+        .name="R26T Signal",
+        .priv=&gd5d4_r26t_age,
+        .max=7,
+        .update=gd5d4_r26t_signal_update,
+        .help="Last 8 non-repetitive GUI events."
+    },
+    {
+        .name="R26T Signal ARG",
+        .priv=&gd5d4_r26t_dummy,
+        .max=0,
+        .update=gd5d4_r26t_arg_update,
+        .help="ARG of selected R26T Signal age."
+    },
+    {
+        .name="R26T Noise4",
+        .priv=&gd5d4_r26t_dummy,
+        .max=0,
+        .update=gd5d4_r26t_noise_update,
+        .help="Type4 param0 count and last ARG."
+    },
+    {
+        .name="R26R Capture",
+        .priv=&gd5d4_r26r_arm,
+        .max=1,
+        .help="Set ON, touch ML menu, then reopen Debug."
+    },
+    {
+        .name="R26R Events",
+        .priv=&gd5d4_r26r_dummy,
+        .max=0,
+        .update=gd5d4_r26r_count_update,
+        .help="Menu GUI events recorded before Canon routing."
+    },
+    {
+        .name="R26R History",
+        .priv=&gd5d4_r26r_age,
+        .max=7,
+        .update=gd5d4_r26r_history_update,
+        .help="0=newest, 7=oldest; T=type, P=param."
+    },
+    {
+        .name="R24C Samples",
+        .priv=&gd5d4_r24c_menu_dummy,
+        .max=0,
+        .update=gd5d4_r24c_count_update,
+        .help="Combined graph samples, capped at 192."
+    },
+    {
+        .name="R24C YUV avg/max",
+        .priv=&gd5d4_r24c_menu_dummy,
+        .max=0,
+        .update=gd5d4_r24c_yuv_update,
+        .help="hist_build execution time, microseconds."
+    },
+    {
+        .name="R24C WF avg/max",
+        .priv=&gd5d4_r24c_menu_dummy,
+        .max=0,
+        .update=gd5d4_r24c_wf_update,
+        .help="Waveform cache section, microseconds."
+    },
+    {
+        .name="R24C HIST avg/max",
+        .priv=&gd5d4_r24c_menu_dummy,
+        .max=0,
+        .update=gd5d4_r24c_hist_update,
+        .help="Histogram cache section, microseconds."
+    },
+    {
+        .name="R24C Total avg/max",
+        .priv=&gd5d4_r24c_menu_dummy,
+        .max=0,
+        .update=gd5d4_r24c_total_update,
+        .help="Complete combined producer, microseconds."
+    },
+    {
+        .name="R24C Period avg/max",
+        .priv=&gd5d4_r24c_menu_dummy,
+        .max=0,
+        .update=gd5d4_r24c_interval_update,
+        .help="Time between combined producer starts."
+    },
+    {
+        .name="R24C Clock read",
+        .priv=&gd5d4_r24c_menu_dummy,
+        .max=0,
+        .update=gd5d4_r24c_clock_update,
+        .help="Two consecutive clock reads, microseconds."
+    },
+    {
+        .name="R25B Sleep 33/200",
+        .priv=&gd5d4_r24c_menu_dummy,
+        .max=0,
+        .update=gd5d4_r25b_sleep_update,
+        .help="Number of 33ms / 200ms sleep choices."
+    },
+
+    {
+        .name="R26D Fast/probe",
+        .priv=&gd5d4_r24c_menu_dummy,
+        .max=0,
+        .update=gd5d4_r26d_debug_update,
+        .help="Number of 33ms / 200ms sleep choices."
+    },
+
+};
+#endif
+
 static void zebra_init()
 {
     precompute_yuv2rgb();
+
+#ifdef CONFIG_5D4
+    /*
+     * LIVEGND13-R3:
+     * Keep all Live GND code compiled and linked,
+     * but suppress Shoot menu registration at runtime.
+     */
+    static volatile int livegnd13_register_menu = 0;
+
+    if (livegnd13_register_menu)
+    {
+        menu_add(
+            "Shoot",
+            live_gnd_menus,
+            COUNT(live_gnd_menus)
+        );
+    }
+#endif
+
     menu_add( "Overlay", zebra_menus, COUNT(zebra_menus) );
     menu_add( "Debug", livev_dbg_menus, COUNT(livev_dbg_menus) );
+
+#if defined(CONFIG_5D4) && defined(FEATURE_HISTOGRAM) && defined(FEATURE_WAVEFORM)
+    /* The legacy probes include the only arm controls for R26R/R26W. */
+    const int register_legacy_debug = 0;
+    if (register_legacy_debug)
+        menu_add("Debug", gd5d4_r24c_menus, COUNT(gd5d4_r24c_menus));
+#endif
     //~ menu_add( "Movie", movie_menus, COUNT(movie_menus) );
     //~ menu_add( "Config", cfg_menus, COUNT(cfg_menus) );
     #ifdef FEATURE_CROPMARKS

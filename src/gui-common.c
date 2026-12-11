@@ -450,8 +450,83 @@ static int null_event_handler(struct event * event) { return 1; }
 int handle_module_keys(struct event * event) __attribute__((weak,alias("null_event_handler")));
 int handle_flexinfo_keys(struct event * event) __attribute__((weak,alias("null_event_handler")));
 
+
+#ifdef CONFIG_5D4
+/*
+ * R27B: read-only upstream event observer.
+ * No events are consumed, rewritten or injected.
+ * Reset is tied to R26W Arm through zebra.c.
+ */
+static volatile unsigned int r27b_enabled = 0;
+
+volatile unsigned int r27b_press = 0;
+volatile unsigned int r27b_release = 0;
+volatile unsigned int r27b_e47 = 0;
+volatile unsigned int r27b_e61 = 0;
+
+volatile unsigned int r27b_t47 = 0xffffffffU;
+volatile unsigned int r27b_t61 = 0xffffffffU;
+
+volatile unsigned int r27b_hs_type = 255;
+volatile unsigned int r27b_hs_arg = 0;
+volatile unsigned int r27b_hs_fake = 0;
+
+void gd5d4_r27b_reset(void)
+{
+    r27b_enabled = 1;
+
+    r27b_press = 0;
+    r27b_release = 0;
+    r27b_e47 = 0;
+    r27b_e61 = 0;
+
+    r27b_t47 = 0xffffffffU;
+    r27b_t61 = 0xffffffffU;
+
+    r27b_hs_type = 255;
+    r27b_hs_arg = 0;
+    r27b_hs_fake = 0;
+}
+
+static void gd5d4_r27b_track(struct event *event)
+{
+    if (!r27b_enabled || !event)
+        return;
+
+    if (event->param == BGMT_PRESS_HALFSHUTTER)
+    {
+        r27b_press++;
+        r27b_hs_type = (unsigned int)event->type;
+        r27b_hs_arg = (unsigned int)event->arg;
+        r27b_hs_fake = IS_FAKE(event) ? 1U : 0U;
+    }
+
+    if (event->param == BGMT_UNPRESS_HALFSHUTTER)
+        r27b_release++;
+
+    if (event->type == 0 && event->param == 0x47)
+    {
+        r27b_e47++;
+        if (r27b_t47 == 0xffffffffU)
+            r27b_t47 = (unsigned int)get_ms_clock();
+    }
+
+    if (event->type == 0 &&
+        event->param == 0x61 &&
+        event->arg == 0x18)
+    {
+        r27b_e61++;
+        if (r27b_t61 == 0xffffffffU)
+            r27b_t61 = (unsigned int)get_ms_clock();
+    }
+}
+#endif
+
 int handle_common_events_by_feature(struct event * event)
 {
+#ifdef CONFIG_5D4
+    gd5d4_r27b_track(event);
+#endif
     // common to most cameras
     // there may be exceptions
 
@@ -621,6 +696,11 @@ int handle_common_events_by_feature(struct event * event)
     /* (some cameras may block it in certain modes) */
     if (handle_lv_afframe_workaround(event) == 0) return 0;
 
+#if defined(CONFIG_5D4) && defined(FEATURE_HISTOGRAM) && defined(FEATURE_WAVEFORM) && defined(FEATURE_ZEBRA)
+    /* GHOST11I: delay eligible INFO; forward this same event once. */
+    extern void gd5d4_g11i_before_canon_info(struct event *event);
+    gd5d4_g11i_before_canon_info(event);
+#endif
     return 1;
 }
 

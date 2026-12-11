@@ -3,17 +3,17 @@
  */
 /*
  * Copyright (C) 2009 Trammell Hudson <hudson+ml@osresearch.net>
- * 
+ *
  * This program is free software; you can redistribute it and/or
  * modify it under the terms of the GNU General Public License
  * as published by the Free Software Foundation; either version 2
  * of the License, or (at your option) any later version.
- * 
+ *
  * This program is distributed in the hope that it will be useful,
  * but WITHOUT ANY WARRANTY; without even the implied warranty of
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
  * GNU General Public License for more details.
- * 
+ *
  * You should have received a copy of the GNU General Public License
  * along with this program; if not, write to the
  * Free Software Foundation, Inc.,
@@ -88,13 +88,13 @@ static int duplicate_check_dirty = 1;
 /*
 int sem_line = 0;
 
-int take_semapore_dbg(int sem, int timeout, int line) 
-{ 
-    bmp_printf(FONT_LARGE, 0, 0, "take: %d (%d) ", sem_line, line); 
-    int ans = take_semaphore(sem, timeout); 
-    sem_line = line; 
-    bmp_printf(FONT_LARGE, 0, 0, "take: OK "); 
-    return ans; 
+int take_semapore_dbg(int sem, int timeout, int line)
+{
+    bmp_printf(FONT_LARGE, 0, 0, "take: %d (%d) ", sem_line, line);
+    int ans = take_semaphore(sem, timeout);
+    sem_line = line;
+    bmp_printf(FONT_LARGE, 0, 0, "take: OK ");
+    return ans;
 }
 
 #define TAKE_SEMAPHORE(sem, timeout) take_semapore_dbg(sem, timeout, __LINE__)
@@ -106,6 +106,212 @@ extern struct semaphore * gui_sem;
 static struct semaphore * menu_redraw_sem;
 static int menu_damage;
 static int menu_shown = false;
+
+#ifdef CONFIG_5D4
+/* R26W: read-only snapshot of ML menu closure. */
+int gd5d4_r26w_arm = 0;
+
+/*
+ * R27E — first ML menu-close request.
+ * Only records an existing request.
+ * No change to event/semaphore behavior.
+ */
+volatile unsigned int gd5d4_r27e_first = 0;
+volatile unsigned int gd5d4_r27e_last = 0;
+volatile unsigned int gd5d4_r27e_count = 0;
+volatile unsigned int gd5d4_r27e_first_ms = 0;
+volatile unsigned int gd5d4_r27e_first_half = 0;
+
+volatile unsigned int gd5d4_r27e_exec = 0;
+volatile unsigned int gd5d4_r27e_exec_first = 0;
+volatile unsigned int gd5d4_r27e_exec_last = 0;
+volatile unsigned int gd5d4_r27e_exec_count = 0;
+volatile unsigned int gd5d4_r27e_exec_ms = 0;
+volatile unsigned int gd5d4_r27e_exec_half = 0;
+
+void gd5d4_r27e_reset(void)
+{
+    gd5d4_r27e_first = 0;
+    gd5d4_r27e_last = 0;
+    gd5d4_r27e_count = 0;
+    gd5d4_r27e_first_ms = 0;
+    gd5d4_r27e_first_half = 0;
+
+    gd5d4_r27e_exec = 0;
+    gd5d4_r27e_exec_first = 0;
+    gd5d4_r27e_exec_last = 0;
+    gd5d4_r27e_exec_count = 0;
+    gd5d4_r27e_exec_ms = 0;
+    gd5d4_r27e_exec_half = 0;
+}
+
+static void gd5d4_r27e_note(unsigned int reason)
+{
+    if (!gd5d4_r26w_arm ||
+        !menu_shown ||
+        gd5d4_r27e_exec)
+        return;
+
+    if (!gd5d4_r27e_first)
+    {
+        gd5d4_r27e_first_ms =
+            (unsigned int)get_ms_clock();
+
+        gd5d4_r27e_first_half =
+            HALFSHUTTER_PRESSED ? 1U : 0U;
+
+        gd5d4_r27e_first = reason;
+    }
+
+    gd5d4_r27e_last = reason;
+    gd5d4_r27e_count++;
+}
+
+static void gd5d4_r27e_on_close(void)
+{
+    if (!gd5d4_r26w_arm ||
+        !menu_shown ||
+        gd5d4_r27e_exec)
+        return;
+
+    gd5d4_r27e_exec_first =
+        gd5d4_r27e_first;
+
+    gd5d4_r27e_exec_last =
+        gd5d4_r27e_last;
+
+    gd5d4_r27e_exec_count =
+        gd5d4_r27e_count;
+
+    gd5d4_r27e_exec_half =
+        HALFSHUTTER_PRESSED ? 1U : 0U;
+
+    gd5d4_r27e_exec_ms =
+        (unsigned int)get_ms_clock();
+
+    gd5d4_r27e_exec = 1;
+}
+
+volatile unsigned int gd5d4_r26w_close_count = 0;
+volatile unsigned int gd5d4_r26w_mode = 0;
+volatile unsigned int gd5d4_r26w_gui_state = 0;
+volatile unsigned int gd5d4_r26w_flags = 0;
+volatile unsigned int gd5d4_r26w_pollmask = 0;
+volatile unsigned int gd5d4_r26w_guard_hits = 0;
+volatile unsigned int gd5d4_r26w_last_pollmask = 0;
+volatile unsigned int gd5d4_r26w_last_guard = 0;
+
+/* R26Y: first half-shutter closure origin.
+ * 0=unobserved, 1=redraw physical-state fallback,
+ * 2=BGMT_PRESS_HALFSHUTTER event.
+ */
+volatile unsigned int gd5d4_r26y_origin = 0;
+volatile unsigned int gd5d4_r26y_mode = 0;
+volatile unsigned int gd5d4_r26y_gui_state = 0;
+volatile unsigned int gd5d4_r26y_half = 0;
+volatile unsigned int gd5d4_r26y_type = 255;
+volatile unsigned int gd5d4_r26y_param = 0;
+volatile unsigned int gd5d4_r26y_arg = 0;
+volatile unsigned int gd5d4_r26y_fake = 0;
+volatile unsigned int gd5d4_r26y_start_ms = 0;
+volatile unsigned int gd5d4_r26y_delta_ms = 0;
+
+/* R27A: observe events reaching the ML menu input handler.
+ * Keep recording after close until the next explicit arm.
+ */
+static volatile unsigned int gd5d4_r27a_active = 0;
+volatile unsigned int gd5d4_r27a_press = 0;
+volatile unsigned int gd5d4_r27a_release = 0;
+volatile unsigned int gd5d4_r27a_e47 = 0;
+volatile unsigned int gd5d4_r27a_e61 = 0;
+volatile unsigned int gd5d4_r27a_e32 = 0;
+volatile unsigned int gd5d4_r27a_type = 255;
+volatile unsigned int gd5d4_r27a_arg = 0;
+volatile unsigned int gd5d4_r27a_fake = 0;
+volatile unsigned int gd5d4_r27a_mode = 0;
+volatile unsigned int gd5d4_r27a_half = 0;
+volatile unsigned int gd5d4_r27a_press_ms = 0;
+
+void gd5d4_r27a_reset(void)
+{
+    gd5d4_r27a_active = 1;
+    gd5d4_r27a_press = 0;
+    gd5d4_r27a_release = 0;
+    gd5d4_r27a_e47 = 0;
+    gd5d4_r27a_e61 = 0;
+    gd5d4_r27a_e32 = 0;
+    gd5d4_r27a_type = 255;
+    gd5d4_r27a_arg = 0;
+    gd5d4_r27a_fake = 0;
+    gd5d4_r27a_mode = 0;
+    gd5d4_r27a_half = 0;
+    gd5d4_r27a_press_ms = 0;
+}
+
+static void gd5d4_r27a_track(struct event *event)
+{
+    if (!event || !gd5d4_r27a_active)
+        return;
+
+    if (event->param == BGMT_PRESS_HALFSHUTTER)
+    {
+        gd5d4_r27a_press++;
+        gd5d4_r27a_type = (unsigned int)event->type;
+        gd5d4_r27a_arg = (unsigned int)event->arg;
+        gd5d4_r27a_fake = IS_FAKE(event) ? 1U : 0U;
+        gd5d4_r27a_mode = (unsigned int)CURRENT_GUI_MODE;
+        gd5d4_r27a_half =
+            get_halfshutter_pressed() ? 1U : 0U;
+        gd5d4_r27a_press_ms =
+            (unsigned int)get_ms_clock();
+    }
+
+    if (event->param == BGMT_UNPRESS_HALFSHUTTER)
+        gd5d4_r27a_release++;
+
+    if (event->type == 0 && event->param == 0x47)
+        gd5d4_r27a_e47++;
+
+    if (event->type == 0 &&
+        event->param == 0x61 &&
+        event->arg == 0x18)
+        gd5d4_r27a_e61++;
+
+    if (event->type == 2 && event->param == 0x32)
+        gd5d4_r27a_e32++;
+}
+
+
+static void gd5d4_r26y_capture(
+    unsigned int origin, struct event *event)
+{
+    extern int gui_state;
+
+    if (!gd5d4_r26w_arm || gd5d4_r26y_origin)
+        return;
+
+    gd5d4_r26y_mode =
+        (unsigned int)CURRENT_GUI_MODE;
+    gd5d4_r26y_gui_state =
+        (unsigned int)gui_state;
+    gd5d4_r26y_half =
+        get_halfshutter_pressed() ? 1U : 0U;
+
+    gd5d4_r26y_type =
+        event ? (unsigned int)event->type : 255U;
+    gd5d4_r26y_param =
+        event ? (unsigned int)event->param : 0U;
+    gd5d4_r26y_arg =
+        event ? (unsigned int)event->arg : 0U;
+    gd5d4_r26y_fake =
+        event && IS_FAKE(event) ? 1U : 0U;
+
+    gd5d4_r26y_start_ms =
+        (unsigned int)get_ms_clock();
+
+    gd5d4_r26y_origin = origin;
+}
+#endif
 static int menu_lv_transparent_mode; // for ISO, kelvin...
 static int config_dirty = 0;
 
@@ -121,6 +327,304 @@ static int menu_redraw_cancel = 0;
 
 static int submenu_level = 0;
 static int edit_mode = 0;
+
+#ifdef CONFIG_5D4
+
+/*
+ * TESTLV6 — LIVEVIEW NO-HOST MENU ON DEDICATED LAYER1
+ *
+ * While active:
+ *
+ *   LiveView video     -> Canon YUV pipeline
+ *   Canon live GUI     -> XIMR layer0, disabled
+ *   ML menu            -> dedicated XIMR layer1
+ *
+ * No Canon GUI mode transition is permitted.
+ */
+static volatile int
+testlv6_lv_menu_no_host_5d4 = 0;
+
+/*
+ * TESTLV15D-B — Q-host keepalive state.
+ *
+ * Declared here because menu_ensure_canon_dialog() uses these
+ * before the later LV15B implementation block.
+ */
+static volatile unsigned int
+    testlv15d_q_host_last_refresh_ms_5d4 = 0;
+
+
+/*
+ * TESTNS16E-RC4 — hidden Q-host exit race guard.
+ *
+ * Physical root DELETE arms this synchronously before
+ * menu_task starts menu_close().
+ *
+ * Once armed, same-state SetGUIRequestMode(0x29)
+ * keepalive is forbidden.
+ */
+static volatile int
+    testlv15d_q_host_exit_armed_5d4 = 0;
+
+
+/*
+ * TESTHS2A — half-shutter close single-flight.
+ *
+ * The physical half-shutter may be observed both by:
+ *
+ *   handle_ml_menu_keys()
+ *   menu_redraw_task() / get_halfshutter_pressed()
+ *
+ * Both paths historically requested gui_sem independently,
+ * which can turn one physical press into two menu toggles.
+ */
+static volatile int
+    tesths2a_halfshutter_close_armed_5d4 = 0;
+
+
+/*
+ * TESTHS5A — early retire of dedicated ML layer1.
+ *
+ * HS4C3 HW proved the visible post-half-shutter ML frame is NOT
+ * a logical menu_open(); it is stale compositor content.
+ *
+ * For physical half-shutter teardown from normal non-LV PLAY
+ * host only, blank+disable layer1 BEFORE Canon PLAY->shooting.
+ */
+static volatile int
+    tesths5a_halfshutter_teardown_5d4 = 0;
+
+
+
+/*
+ * TESTNS16B — normal-shooting copycat Q-host state.
+ *
+ * Canon shooting GUI is frozen on dedicated layer1 before Q.
+ * Canon layer0 is then hidden and Q is used only as an invisible
+ * input-ownership host underneath ML.
+ */
+static volatile int
+    testns16b_shoot_q_host_pending_5d4 = 0;
+
+static volatile unsigned int
+    testns16b_shoot_q_host_poll_count_5d4 = 0;
+
+static volatile int
+    testns16b_shoot_copycat_active_5d4 = 0;
+
+
+/*
+ * TESTGM18A — naked Canon LiveView host probe.
+ *
+ * 0 = normal ML behaviour
+ * 1 = Canon GUI mode 0x4A probe active
+ *
+ * During this test:
+ *   no ML menu
+ *   no layer1 curtain
+ *   no XIMR manipulation
+ *   no Q host
+ */
+static volatile int
+    testgm18a_lv_host_probe_active_5d4 = 0;
+
+/*
+ * TESTLV15C — hidden Q#2 LiveView exit.
+ *
+ * stage 0 = idle
+ * stage 1 = ML closed; Q#2 not sent yet
+ * stage 2 = Q#2 sent; waiting for Canon to leave 0x29
+ */
+static volatile int
+testlv15c_lv_q_exit_stage_5d4 = 0;
+
+static volatile unsigned int
+testlv15c_lv_q_exit_poll_count_5d4 = 0;
+
+
+/*
+ * TESTNS16F-B — consecutive post-Q2 non-Q samples.
+ *
+ * Q exit is accepted only after CURRENT_GUI_MODE has remained
+ * != 0x29 for 150 ms continuously.
+ *
+ * Callback remains state-only: no XIMR operations here.
+ */
+static volatile unsigned int
+testlv15c_lv_q_exit_stable_count_5d4 = 0;
+
+static int
+testlv6_publish_menu_layer1_5d4(void);
+
+
+/*
+ * Z31Y-B shared state owned by zebra.c.
+ */
+extern uint32_t gd5d4_z31y_menu_cell_mask[1350];
+extern volatile uint32_t gd5d4_z31y_menu_generation;
+extern volatile int gd5d4_z31y_menu_active;
+
+/*
+ * GHOST08B-ENTRY-SINGLEFLIGHT
+ *
+ * Owned by zebra.c.
+ * 1 only while LV -> ML menu entry is still in progress.
+ */
+extern volatile int gd5d4_layer1_menu_entry_pending;
+
+extern int
+gd5d4_z31y_zebra_only_scope_now(void);
+
+extern int
+gd5d4_z31y_entry_scope_now(void);
+
+extern volatile int
+gd5d4_z31y_late_handoff_inhibit;
+
+extern volatile int
+gd5d4_layer1_menu_entry_pending;
+
+extern volatile unsigned int
+gd5d4_fad05_alpha_scale_5d4;
+
+/*
+ * GHOST09A-ENTRY-COMMIT-EXIT-FRAME-FADE
+ *
+ * Zebra owns both single-flight latches and the post-ML
+ * frame-driven fade lifecycle.
+ */
+extern volatile int
+gd5d4_z31y_exit_pending;
+
+/*
+ * GHOST10A-DETERMINISTIC-EXIT-FADE
+ *
+ * Stable per-menu-session scope.
+ * Captured synchronously at LV -> ML DELETE, before ML takes
+ * ownership of layer1.
+ */
+static volatile int
+gd5d4_ghost10_zebra_menu_session_5d4 = 0;
+
+extern void
+gd5d4_z31y_menu_entry_committed(void);
+
+extern void
+gd5d4_z31y_menu_exit_arm(void);
+
+extern void
+gd5d4_g10c_dump_exit_diag_if_blocked(void);
+
+extern int
+test26e_5d4_gdraw_clear_both_keepalive(void);
+
+extern int gd5d4_g10t_entry_fade_frame(unsigned int alpha);
+extern void gd5d4_focus_menu_close_complete(void);
+extern int gd5d4_g11c_exit_scope_now(void);
+
+extern int
+testfad04a_5d4_gdraw_scale_visible_alpha(
+    unsigned int num,
+    unsigned int den
+);
+
+
+extern void gd5d4_ghost03_reset_5d4(void);
+extern void gd5d4_ghost03_mark_menu_begin_5d4(const void *dst);
+extern void gd5d4_ghost03_mark_menu_pre_5d4(void);
+extern void gd5d4_ghost03_mark_menu_post_5d4(int rc);
+
+/*
+ * GD-D6-ZEBRA31Y-G1-ENTRY-COMMIT-TIMELINE
+ * RAM-only transition markers implemented in zebra.c.
+ */
+extern void gd5d4_g1_start_entry_trace(void);
+extern void gd5d4_r61_stamp(unsigned int slot);
+extern void gd5d4_g1_mark_raw4a(uint32_t post);
+extern void gd5d4_g1_mark_gs_poll(
+    uint32_t gui,
+    uint32_t gen_before,
+    uint32_t gen_now,
+    uint32_t busy
+);
+extern void gd5d4_g1_mark_gs_handoff(
+    uint32_t gen_before,
+    uint32_t gen_now,
+    uint32_t busy
+);
+extern void gd5d4_g1_mark_mode4a(void);
+extern void gd5d4_g1_mark_menu_shown(void);
+extern void gd5d4_g1_mark_menu_active(void);
+
+extern void gd5d4_g3_menu_lock_wait_start(void);
+extern void gd5d4_g3_menu_lock_acquired(void);
+extern void gd5d4_g3_menu_publish_return(int rc);
+extern void gd5d4_g3_menu_lock_released(void);
+
+
+/*
+ * TEST262E-Q-REFRESH
+ *
+ * Workaround for the normal-shooting no-host root-close ghost.
+ *
+ * A physical Q press after the stale ML frame restores Canon's
+ * shooting GUI correctly.  Reproduce that action only after the
+ * ordinary ML menu_close() lifecycle has completed.
+ */
+static volatile int test262e_q_refresh_pending = 0;
+
+/*
+ * TEST262F-DOUBLE-Q-EXIT
+ *
+ * Physical hardware test:
+ *
+ *   Q -> temporary Canon Quick Control GUI
+ *   Q again after ~500 ms -> normal shooting GUI
+ *
+ * Only send the second Q if Canon really reached GUI mode 0x29.
+ */
+static void test262f_q_exit_cbr()
+{
+    if (
+        !menu_shown &&
+        !lv_5d4 &&
+        CURRENT_GUI_MODE == 0x29
+    )
+    {
+        fake_simple_button(BGMT_Q);
+    }
+}
+
+static void test262e_q_refresh_cbr()
+{
+    /*
+     * First Q: reproduce the hardware action already proven by
+     * TEST262E to remove the stale ML RGBA frame.
+     *
+     * The second Q is scheduled only after the first one has
+     * actually been submitted.
+     */
+    if (
+        !menu_shown &&
+        !lv_5d4 &&
+        CURRENT_GUI_MODE == 0
+    )
+    {
+        fake_simple_button(BGMT_Q);
+
+        /*
+         * TEST262F:
+         *
+         * 500 ms is intentionally conservative: this exact
+         * physical Q -> wait -> Q sequence was hardware-verified.
+         *
+         * The second callback checks GUI mode 0x29 again before
+         * injecting anything.
+         */
+        delayed_call(500, test262f_q_exit_cbr, 0);
+    }
+}
+#endif
 static int customize_mode = 0;
 static int advanced_mode = 0;       /* cached value; only for submenus for now */
 static int caret_position = 0;
@@ -161,7 +665,7 @@ extern void CancelDateTimer();
 
 static int can_be_turned_off(struct menu_entry * entry)
 {
-    return 
+    return
     (IS_BOOL(entry) && entry->icon_type != IT_DICE) ||
      entry->icon_type == IT_PERCENT_OFF ||
      entry->icon_type == IT_PERCENT_LOG_OFF ||
@@ -184,7 +688,7 @@ static int can_be_turned_off(struct menu_entry * entry)
 
 static int is_visible(struct menu_entry * entry)
 {
-    return 
+    return
         (
             !(HAS_CURRENT_HIDDEN_FLAG(entry) || IMPLICIT_MY_MENU_HIDING(entry)) ||
             customize_mode ||
@@ -238,6 +742,7 @@ static void submenu_display(struct menu * submenu);
 static void start_redraw_flood();
 static struct menu * menu_find_by_name(const char * name,  int icon);
 void menu_toggle_submenu();
+void menu_close_submenu();
 
 extern int gui_state;
 void menu_enable_lv_transparent_mode()
@@ -444,7 +949,7 @@ void customize_menu_init()
     my_menu = menu_find_by_name( MY_MENU_NAME, ICON_ML_MYMENU  );
     menu_add(MY_MENU_NAME, my_menu_placeholders, COUNT(my_menu_placeholders));
     my_menu->no_name_lookup = 1;
-    
+
     mod_menu = menu_find_by_name(MOD_MENU_NAME, ICON_ML_MODIFIED);
     menu_add(MOD_MENU_NAME, mod_menu_placeholders, COUNT(mod_menu_placeholders));
     mod_menu->no_name_lookup = 1;
@@ -463,14 +968,14 @@ static int round_to_125(int val)
     {
         return -round_to_125(-val);
     }
-    
+
     int mag = 1;
     while (val >= 30)
     {
         val /= 10;
         mag *= 10;
     }
-    
+
     if (val <= 2)
         {}
     else if (val <= 3)
@@ -481,7 +986,7 @@ static int round_to_125(int val)
         val = 10;
     else
         val = 20;
-    
+
     return val * mag;
 }
 
@@ -490,14 +995,14 @@ static int round_to_R10(int val)
 {
     if (val < 0)
         return -round_to_R10(-val);
-    
+
     int mag = 1;
     while (val >= 30)
     {
         val /= 10;
         mag *= 10;
     }
-    
+
     if (val <= 6)
         {}
     else if (val <= 8)
@@ -514,7 +1019,7 @@ static int round_to_R10(int val)
         val = 25;
     else
         val = 30;
-    
+
     return val * mag;
 }
 
@@ -523,14 +1028,14 @@ static int round_to_R20(int val)
 {
     if (val < 0)
         return -round_to_R20(-val);
-    
+
     int mag = 1;
     while (val >= 60)
     {
         val /= 10;
         mag *= 10;
     }
-    
+
     if (val <= 12)
         {}
     else if (val <= 14)
@@ -561,7 +1066,7 @@ static int round_to_R20(int val)
         val = 55;
     else
         val = 60;
-    
+
     return val * mag;
 }
 
@@ -639,7 +1144,7 @@ static void menu_numeric_toggle_long_range(int* val, int delta, int min, int max
         else if (a >= 1000) M = 50;
         else if (a >= 200) M = 10;
         else if (a >= 100) M = 5;
-        
+
         v += delta;
         while (v % M)
         {
@@ -648,7 +1153,7 @@ static void menu_numeric_toggle_long_range(int* val, int delta, int min, int max
             v += delta;
         }
     }
-    
+
     set_config_var_ptr(val, v);
 }
 
@@ -689,7 +1194,7 @@ static int64_t get_caret_delta(struct menu_entry * entry, int64_t sign)
 
 static int uses_caret_editing(struct menu_entry * entry)
 {
-    return 
+    return
         entry->select == 0 &&   /* caret editing requires its own toggle logic */
         (entry->unit == UNIT_DEC || entry->unit == UNIT_HEX  || entry->unit == UNIT_TIME ||
          entry->unit == UNIT_TIME_MS || entry->unit == UNIT_TIME_US);  /* only these caret edit modes are supported */
@@ -768,18 +1273,18 @@ void menu_numeric_toggle_time(int * val, int delta, int min, int max)
     for(i = COUNT(deltas) - 1; i > 0; i--)
         if(deltas[i] * 4 <= (delta < 0 ? *val - 1 : *val)) break;
     delta *= deltas[i];
-    
+
     int new_val = (*val + delta) / delta * delta;
     if(new_val > max) new_val = min;
     if(new_val < min) new_val = max;
-    
+
     set_config_var_ptr(val, new_val);
 }
 
 static void menu_numeric_toggle_fast(int* val, int delta, int min, int max, int unit, int edit_mode, int ignore_timing)
 {
     ASSERT(IS_ML_PTR(val));
-    
+
     static int prev_t = 0;
     static int prev_delta = 1000;
     int t = get_ms_clock();
@@ -821,7 +1326,7 @@ static void menu_numeric_toggle_fast(int* val, int delta, int min, int max, int 
         // If so, consider fixing MOD itself
         set_config_var_ptr(val, MOD(*val - min + delta, max - min + 1) + min);
     }
-    
+
     prev_delta = t - prev_t;
     prev_t = t;
 }
@@ -853,7 +1358,7 @@ static void entry_guess_icon_type(struct menu_entry * entry)
         else if (entry->min != entry->max)
         {
             entry->icon_type = entry->max == 1 && entry->min == 0 ? IT_BOOL :
-                entry->max - entry->min > 10 ? 
+                entry->max - entry->min > 10 ?
                     (entry->max * entry->min <= 0 ? IT_PERCENT_LOG_OFF : IT_PERCENT_LOG) :
                     (entry->max * entry->min <= 0 ? IT_PERCENT_OFF : IT_PERCENT);
         }
@@ -879,7 +1384,7 @@ static int guess_submenu_enabled(struct menu_entry * entry)
     {
         return MENU_INT(entry);
     }
-    else 
+    else
     {   // otherwise, look in the children submenus; if one is true, then submenu icon is drawn as "true"
         struct menu_entry * e = entry->children;
 
@@ -935,7 +1440,7 @@ static void entry_draw_icon(
         case IT_ALWAYS_ON:
             menu_draw_icon(x, y, MNI_AUTO, 0, warn);
             break;
-            
+
         //~ case IT_SIZE:
             //~ if (!enabled) menu_draw_icon(x, y, MNI_OFF, 0, warn);
             //~ else menu_draw_icon(x, y, MNI_SIZE, SELECTED_INDEX(entry) | (NUM_CHOICES(entry) << 16), warn);
@@ -945,12 +1450,12 @@ static void entry_draw_icon(
             if (!enabled) menu_draw_icon(x, y, MNI_DICE_OFF, 0 | (NUM_CHOICES(entry) << 16), warn);
             else menu_draw_icon(x, y, MNI_DICE, SELECTED_INDEX(entry) | (NUM_CHOICES(entry) << 16), warn);
             break;
-        
+
         case IT_DICE_OFF:
             if (!enabled) menu_draw_icon(x, y, MNI_DICE_OFF, 0 | (NUM_CHOICES(entry) << 16), warn);
             menu_draw_icon(x, y, MNI_DICE_OFF, SELECTED_INDEX(entry) | (NUM_CHOICES(entry) << 16), warn);
             break;
-        
+
         case IT_PERCENT_OFF:
         {
             int p = SELECTED_INDEX(entry) * 100 / (NUM_CHOICES(entry)-1);
@@ -986,7 +1491,7 @@ static void entry_draw_icon(
             menu_draw_icon(x, y, MENU_INT(entry) ? MNI_DISABLE : MNI_NEUTRAL, 0, warn);
             break;
 
-/*        
+/*
         case IT_DISABLE_SOME_FEATURE_NEG:
             menu_draw_icon(x, y, MENU_INT(entry) ? MNI_NEUTRAL : MNI_DISABLE, 0, warn);
             break;
@@ -1162,11 +1667,11 @@ menu_has_visible_items(struct menu * menu)
            0)
             return 0;
     }
-    
+
     for (struct menu_entry * entry = menu->children; entry; entry = entry->next)
     {
         /* hide the Customize menu if everything else from Prefs is also hidden */
-        if (entry == &customize_menu[0]) 
+        if (entry == &customize_menu[0])
             continue;
 
         if (is_visible(entry))
@@ -1197,7 +1702,7 @@ void menu_fixup_pic(struct menu_entry * new_entry, int count)
 {
     struct menu_entry * main_ptr = new_entry;
     struct menu_entry * sub_ptr;
-    
+
     while(count)
     {
         main_ptr->select = PIC_RESOLVE(main_ptr->select);
@@ -1209,27 +1714,27 @@ void menu_fixup_pic(struct menu_entry * new_entry, int count)
         main_ptr->priv = PIC_RESOLVE(main_ptr->priv);
         main_ptr->children = PIC_RESOLVE(main_ptr->children);
         main_ptr->choices = PIC_RESOLVE(main_ptr->choices);
-        
+
         if(main_ptr->choices)
         {
             for(int pos = 0; pos <= main_ptr->max; pos++)
             {
                 main_ptr->choices[pos] = PIC_RESOLVE(main_ptr->choices[pos]);
             }
-        }   
-        
+        }
+
         if(main_ptr->children)
         {
             int entries = 0;
-            
+
             while(main_ptr->children[entries].priv != MENU_EOL_PRIV)
             {
                 entries++;
             }
-            
+
             menu_fixup_pic(main_ptr->children, entries);
         }
-        
+
         main_ptr++;
         count--;
     }
@@ -1257,10 +1762,10 @@ static void placeholder_copy(struct menu_entry * dst, struct menu_entry * src)
     int hidden = dst->hidden;
     int jhidden = dst->jhidden;
     uint64_t usage_counters = dst->usage_counters;
-    
+
     /* also keep the name pointer, which will help when removing the menu and restoring the placeholder */
     char* name = (char*) dst->name;
-    
+
     memcpy(dst, src, sizeof(struct menu_entry));
 
     dst->next = next;
@@ -1290,17 +1795,17 @@ menu_update_placeholder(struct menu * menu, struct menu_entry * new_entry)
     {
         return;
     }
-    
+
     for (struct menu_entry * entry = menu->children; entry; entry = entry->next)
     {
         if (entry != new_entry && MENU_IS_PLACEHOLDER(entry) && streq(entry->name, new_entry->name))
         { /* found, let's try to swap the entries */
-            
+
             placeholder_copy(entry, new_entry);
             entry->shidden = 0;
             new_entry->shidden = 1;
             new_entry->placeholder = 1;
-            
+
             if (entry->starred)
                 my_menu_dirty = 1;
 
@@ -1349,7 +1854,7 @@ void menu_add_internal(
 
     menu_flags_load_dirty = 1;
     duplicate_check_dirty = 1;
-    
+
     int count0 = count; // for submenus
 
     struct menu_entry * head = menu->children;
@@ -1477,7 +1982,7 @@ static void menu_remove_entry(struct menu * menu, struct menu_entry * entry)
         // printf("link %s to %x\n", entry->next->name, entry->prev);
         entry->next->prev = entry->prev;
     }
-    
+
     /* remove the submenu */
     /* fixme: won't work with composite submenus */
     if (entry->children)
@@ -1489,7 +1994,7 @@ static void menu_remove_entry(struct menu * menu, struct menu_entry * entry)
             submenu->children = 0;
         }
     }
-    
+
     /* look for placeholder */
     for (struct menu_entry * placeholder = entry->prev; placeholder; placeholder = placeholder->prev)
     {
@@ -1788,9 +2293,9 @@ static void clockmeter_pm(int x, int y, uint32_t arg, int fg, int bg)
     int value = (int8_t)(arg & 0xFF);
     int min = (int8_t)((arg>>8) & 0xFF);
     int max = (int8_t)((arg>>16) & 0xFF);
-    
+
     int M = MAX(ABS(min), ABS(max));
-    
+
     int thr = value * 1800 / M;
     for (int a = 0; a <= 1800; a+=5)
     {
@@ -1954,13 +2459,13 @@ static void hslider(int x, int y, int current, int nmax, int fg, int bg)
     int w = MIN(SW / nmax, 10);
     int W = w * nmax;
     x += (SW-W)/2;
-    
+
     for (int i = 0; i < nmax; i++)
     {
         int xc = x + i*w;
         slider_box(xc, y+SO, MAX(3, w-2), SH, bg);
     }
-    int xc = x + current * w; 
+    int xc = x + current * w;
     slider_box(xc, y+SO, MAX(3, w-2), SH, fg);
 
 #undef SW
@@ -1992,10 +2497,10 @@ static void vslider(int x, int y, int current, int nmax, int fg, int bg)
             int yc = y + i*w;
             slider_box(x+SO, yc, SH, w-3, bg);
         }
-        int yc = y + COERCE(current, 0, nmax-1) * w; 
+        int yc = y + COERCE(current, 0, nmax-1) * w;
         slider_box(x+SO, yc, SH, w-3, fg);
     }
-    
+
 #undef SW
 #undef SH
 #undef SO
@@ -2040,7 +2545,7 @@ static void submenu_only_icon(int x, int y, int color)
         draw_circle(x + 9, y + 16, r, color);
         draw_circle(x + 9, y + 22, r, color);
     }
-    
+
     if (color == COLOR_GREEN1) color = COLOR_WHITE;
     bmp_draw_rect(color, x + 15, y + 10, 10, 1);
     bmp_draw_rect(color, x + 15, y + 16, 10, 1);
@@ -2179,13 +2684,13 @@ static int icon_drawn = 0;
 static void menu_draw_icon(int x, int y, int type, intptr_t arg, int warn)
 {
     if (icon_drawn) return;
-    
+
     icon_drawn = type;
 
 #ifdef CONFIG_MENU_ICONS
 
     x -= MENU_OFFSET;
-    
+
     int color_on = warn ? COLOR_DARK_GREEN1_MOD : COLOR_GREEN1;
     int color_off = 45;
     int color_dis = warn ? 50 : COLOR_RED;
@@ -2228,7 +2733,7 @@ static void menu_draw_icon(int x, int y, int type, intptr_t arg, int warn)
             int i = arg & 0xFFFF;
             int N = arg >> 16;
             //~ maru(x, y, i ? color_on : color_off); return;
-            
+
             //~ if (i == 0) dice_icon(x, y, i-1, N-1, 40, 40);
             //~ else dice_icon(x, y, i-1, N-1, COLOR_GREEN1, 50);
             if (i == 0) //maru(x, y, color_off);
@@ -2247,7 +2752,7 @@ static void menu_draw_icon(int x, int y, int type, intptr_t arg, int warn)
         //~ case MNI_NAMED_COLOR:
         //~ {
             //~ if (warn) maru(x, y, color_on);
-            //~ else color_icon(x, y, (char *)arg); 
+            //~ else color_icon(x, y, (char *)arg);
             //~ return;
         //~ }
         case MNI_RECORD: // MNI_RED_CIRCLE is same value
@@ -2257,7 +2762,7 @@ static void menu_draw_icon(int x, int y, int type, intptr_t arg, int warn)
         case MNI_ORANGE_CIRCLE:
             maru(x, y, COLOR_ORANGE);
             return;
-            
+
         case MNI_SUBMENU:
             submenu_only_icon(x, y, arg ? color_on : color_off); return;
     }
@@ -2276,10 +2781,10 @@ static char* menu_help_get_line(const char* help, int line, char buf[MENU_MAX_HE
     // help text contains more than one line, choose the i'th one
     int i = line;
     if (i < 0) i = 0;
-    
+
     char* start = (char*) help;
     char* end = p;
-    
+
     while (i > 0) // we need to skip some lines
     {
         if (*end == 0) // too many lines skipped? fall back to first line
@@ -2288,14 +2793,14 @@ static char* menu_help_get_line(const char* help, int line, char buf[MENU_MAX_HE
             end = p;
             break;
         }
-        
+
         // there are more lines, skip to next one
         start = end + 1;
         end = strchr(start+1, '\n');
         if (!end) end = (char*) help + strlen(help);
         i--;
     }
-    
+
     // return the substring from "start" to "end"
     int len = MIN(MENU_MAX_HELP_LEN, end - start + 1);
     snprintf(buf, len, "%s", start);
@@ -2318,14 +2823,14 @@ static void pickbox_draw(struct menu_entry * entry, int x0, int y0)
     int hi = entry->max;
     int sel = SELECTED_INDEX(entry) + lo;
     int fnt = SHADOW_FONT(FONT(FONT_LARGE, COLOR_WHITE, COLOR_BLACK));
-    
+
     // don't draw too many items in the pickbox
     if (hi - lo > 10)
     {
         lo = MAX(lo, sel - (sel < hi ? 9 : 10));
         hi = MIN(hi, lo + 10);
     }
-    
+
     // compute the width of the pickbox (what's the longest string?)
     int w = 100;
     for (int i = lo; i <= hi; i++)
@@ -2335,22 +2840,22 @@ static void pickbox_draw(struct menu_entry * entry, int x0, int y0)
 
     // don't draw the pickbox out of the screen
     int h = 32 * (hi-lo+1);
-    
+
     /*#define SUBMENU_HINT_SUFFIX ": advanced..."
     if (entry->children)
     {
         h += 20; // has submenu, display a hint here
         w = MAX(w, font_med.width * (strlen(Q_BTN_NAME) + strlen(SUBMENU_HINT_SUFFIX)));
     }*/
-    
+
     if (y0 + h > 410)
         y0 = 410 - h;
 
     if (x0 + w > 700)
         x0 = 700 - w;
-    
+
     w = 720-x0+16; // extend it till the right edge
-    
+
     // draw the pickbox
     bmp_fill(45, x0-16, y0, w, h+1);
     for (int i = lo; i <= hi; i++)
@@ -2360,12 +2865,12 @@ static void pickbox_draw(struct menu_entry * entry, int x0, int y0)
             selection_bar_backend(MENU_BAR_COLOR, 45, x0-16, y, w, 32);
         bmp_printf(fnt, x0, y, pickbox_string(entry, i));
     }
-    
+
     /*
     if (entry->children)
         bmp_printf(
-            SHADOW_FONT(FONT(FONT_MED, COLOR_CYAN, 45)), 
-            x0, y0 + (hi-lo+1) * 32 + 5, 
+            SHADOW_FONT(FONT(FONT_MED, COLOR_CYAN, 45)),
+            x0, y0 + (hi-lo+1) * 32 + 5,
             "%s" SUBMENU_HINT_SUFFIX,
             Q_BTN_NAME
         );*/
@@ -2385,20 +2890,19 @@ static void menu_clean_footer()
     bmp_fill(bgu, 0, 480-h, 720, h);
 }
 
-static inline int menu_liveview_for_dependencies(void)
+static int menu_global_draw_enabled(void)
 {
 #ifdef CONFIG_5D4
     extern volatile int lv_5d4;
-    return lv_5d4;
-#else
-    return lv;
+    if (lv_5d4) return (get_global_draw_setting() & 1) != 0;
 #endif
+    return get_global_draw();
 }
 
 static int check_default_warnings(struct menu_entry * entry, char* warning)
 {
     warning[0] = 0;
-    
+
     /* all submenu entries depend on the master entry, if any */
     if (IS_SUBMENU(entry->parent_menu))
     {
@@ -2413,17 +2917,23 @@ static int check_default_warnings(struct menu_entry * entry, char* warning)
             }
         }
     }
-    
+
     // default warnings
-         if (DEPENDS_ON(DEP_GLOBAL_DRAW) && !get_global_draw())
+         if (DEPENDS_ON(DEP_GLOBAL_DRAW) && !menu_global_draw_enabled())
+    {
         snprintf(warning, MENU_MAX_WARNING_LEN, GDR_WARNING_MSG);
+#ifdef CONFIG_5D4
+        /* GD OFF suspends drawing, not configuration of its features. */
+        return MENU_WARN_ADVICE;
+#endif
+    }
     else if (DEPENDS_ON(DEP_MOVIE_MODE) && !is_movie_mode())
         snprintf(warning, MENU_MAX_WARNING_LEN, "This feature only works in movie mode.");
     else if (DEPENDS_ON(DEP_PHOTO_MODE) && is_movie_mode())
         snprintf(warning, MENU_MAX_WARNING_LEN, "This feature only works in photo mode.");
-    else if (DEPENDS_ON(DEP_LIVEVIEW) && !menu_liveview_for_dependencies())
+    else if (DEPENDS_ON(DEP_LIVEVIEW) && !lv)
         snprintf(warning, MENU_MAX_WARNING_LEN, "This feature only works in LiveView.");
-    else if (DEPENDS_ON(DEP_NOT_LIVEVIEW) && menu_liveview_for_dependencies())
+    else if (DEPENDS_ON(DEP_NOT_LIVEVIEW) && lv)
         snprintf(warning, MENU_MAX_WARNING_LEN, "This feature does not work in LiveView.");
     else if (DEPENDS_ON(DEP_AUTOFOCUS) && is_manual_focus())
         snprintf(warning, MENU_MAX_WARNING_LEN, "This feature requires autofocus enabled.");
@@ -2448,7 +2958,7 @@ static int check_default_warnings(struct menu_entry * entry, char* warning)
     else if (DEPENDS_ON(DEP_MANUAL_ISO) && !lens_info.raw_iso)
         snprintf(warning, MENU_MAX_WARNING_LEN, "This feature requires manual ISO.");
     else if (DEPENDS_ON(DEP_SOUND_RECORDING) && !sound_recording_enabled())
-        snprintf(warning, MENU_MAX_WARNING_LEN, (was_sound_recording_disabled_by_fps_override() && !fps_should_record_wav()) ? 
+        snprintf(warning, MENU_MAX_WARNING_LEN, (was_sound_recording_disabled_by_fps_override() && !fps_should_record_wav()) ?
             "Sound recording was disabled by FPS override." :
             "Sound recording is disabled. Enable it from Canon menu."
         );
@@ -2458,21 +2968,21 @@ static int check_default_warnings(struct menu_entry * entry, char* warning)
         snprintf(warning, MENU_MAX_WARNING_LEN, "This feature requires %s AF enabled.", is_movie_mode() ? "movie servo" : "continuous");
     else if (DEPENDS_ON(DEP_NOT_CONTINUOUS_AF) && is_continuous_af())
         snprintf(warning, MENU_MAX_WARNING_LEN, "This feature requires %s AF disabled.", is_movie_mode() ? "movie servo" : "continuous");
-    
-    if (warning[0]) 
+
+    if (warning[0])
         return MENU_WARN_NOT_WORKING;
-    
+
     if (entry->selected) // check recommendations
     {
-             if (WORKS_BEST_IN(DEP_GLOBAL_DRAW) && !get_global_draw())
+             if (WORKS_BEST_IN(DEP_GLOBAL_DRAW) && !menu_global_draw_enabled())
             snprintf(warning, MENU_MAX_WARNING_LEN, "This feature works best with GlobalDraw enabled.");
         else if (WORKS_BEST_IN(DEP_MOVIE_MODE) && !is_movie_mode())
             snprintf(warning, MENU_MAX_WARNING_LEN, "This feature works best in movie mode.");
         else if (WORKS_BEST_IN(DEP_PHOTO_MODE) && is_movie_mode())
             snprintf(warning, MENU_MAX_WARNING_LEN, "This feature works best in photo mode.");
-        else if (WORKS_BEST_IN(DEP_LIVEVIEW) && !menu_liveview_for_dependencies())
+        else if (WORKS_BEST_IN(DEP_LIVEVIEW) && !lv)
             snprintf(warning, MENU_MAX_WARNING_LEN, "This feature works best in LiveView.");
-        else if (WORKS_BEST_IN(DEP_NOT_LIVEVIEW) && menu_liveview_for_dependencies())
+        else if (WORKS_BEST_IN(DEP_NOT_LIVEVIEW) && lv)
             snprintf(warning, MENU_MAX_WARNING_LEN, "This feature works best outside LiveView.");
         else if (WORKS_BEST_IN(DEP_AUTOFOCUS) && is_manual_focus())
             snprintf(warning, MENU_MAX_WARNING_LEN, "This feature works best with autofocus enabled.");
@@ -2503,10 +3013,10 @@ static int check_default_warnings(struct menu_entry * entry, char* warning)
         //~ else if (WORKS_BEST_IN(DEP_NOT_CONTINUOUS_AF) && is_continuous_af())
             //~ snprintf(warning, MENU_MAX_WARNING_LEN, "This feature works best with %s AF disabled.", is_movie_mode() ? "movie servo" : "continuous");
 
-        if (warning[0]) 
+        if (warning[0])
             return MENU_WARN_ADVICE;
     }
-    
+
     return MENU_WARN_NONE;
 }
 
@@ -2531,7 +3041,7 @@ entry_default_display_info(
     help[0] = 0;
     warning[0] = 0;
     rinfo[0] = 0;
-    
+
     info->name = name;
     info->short_name = short_name;
     info->value = value;
@@ -2546,7 +3056,7 @@ entry_default_display_info(
 
     info->enabled = entry_guess_enabled(entry);
     info->warning_level = check_default_warnings(entry, warning);
-    
+
     snprintf(name, sizeof(name), "%s", entry->name);
 
     if (entry->choices && SELECTED_INDEX(entry) >= 0 && SELECTED_INDEX(entry) < NUM_CHOICES(entry))
@@ -2640,7 +3150,7 @@ entry_default_display_info(
                     {
                         STR_APPEND(value,"%ds", MEM(entry->priv));
                     }
-                    break;                    
+                    break;
                 }
                 case UNIT_TIME_MS:
                 case UNIT_TIME_US:
@@ -2680,7 +3190,7 @@ static void display_customize_marker(struct menu_entry * entry, int x, int y)
     // star marker
     if (entry->starred)
         bfnt_draw_char(ICON_ML_MYMENU, x, y-4, COLOR_GREEN1, NO_BG_ERASE);
-    
+
     // hidden marker
     else if (HAS_CURRENT_HIDDEN_FLAG(entry))
         batsu(x+4, y, junkie_mode ? COLOR_ORANGE : COLOR_RED);
@@ -2690,14 +3200,14 @@ static void print_help_line(int color, int x, int y, char* msg)
 {
     int fnt = FONT(FONT_MED, color, MENU_BG_COLOR_HEADER_FOOTER);
     int len = bmp_string_width(fnt, msg);
-    
+
     if (len > 720 - 2*x)
     {
         /* squeeze long lines (if the help text is just a bit too long) */
         /* TODO: detect if squeezing fails and beep or print the help line in red; requires changes in the font backend */
         fnt |= FONT_ALIGN_JUSTIFIED | FONT_TEXT_WIDTH(720 - 2*x);
     }
-    
+
     bmp_printf(
         fnt, x, y,
         "%s", msg
@@ -2716,28 +3226,28 @@ entry_print(
 )
 {
     int w0 = w;
-    
+
     int fnt = MENU_FONT;
 
-    if (info->warning_level == MENU_WARN_NOT_WORKING) 
+    if (info->warning_level == MENU_WARN_NOT_WORKING)
         fnt = MENU_FONT_GRAY;
-    
+
     if (submenu_level && !in_submenu)
         fnt = MENU_FONT_GRAY;
-    
+
     int use_small_font = 0;
     int x_font_offset = 0;
     int y_font_offset = (h - (int)font_large.height) / 2;
-    
-    int not_at_home = 
+
+    int not_at_home =
             !entry->parent_menu->selected &&     /* is it in some dynamic menu? (not in its original place) */
             !submenu_level &&                     /* hack: submenus are not marked as "selected", so we can't have dynamic submenus for now */
             1;
-    
+
     /* do not show right-side info in dynamic menus (looks a little tidier) */
     if (not_at_home)
         info->rinfo[0] = 0;
-    
+
     if (
             not_at_home &&                       /* special display to show where it's coming from */
             IS_SUBMENU(entry->parent_menu) &&    /* if it's from a top-level menu, it's obvious where it's coming from */
@@ -2761,7 +3271,7 @@ entry_print(
             /* try to modify the name to show where it's coming from */
             char new_name[100];
             new_name[0] = 0;
-            
+
             if (extra_len >= 5)
             {
                 /* we have some space to show the menu where the original entry is coming from */
@@ -2785,10 +3295,10 @@ entry_print(
                 x, y + y_font_offset,
                 new_name
             );
-            
+
             /* don't indent */
             x_font_offset = 0;
-            
+
             /* don't print the name in the normal way */
             goto skip_name;
         }
@@ -2806,22 +3316,22 @@ skip_name:
     if (0)
         bmp_printf(FONT_SMALL, x, y, "name(%s)(%d) value(%s)(%d)", info->name, strlen(info->name), info->value, strlen(info->value));
 
-    if (info->enabled == 0) 
+    if (info->enabled == 0)
         fnt = MENU_FONT_GRAY;
-    
+
     if (use_small_font)
         fnt = (fnt & ~FONT_MASK) | FONT_MED_LARGE;
-    
+
     // far right end
     int x_end = in_submenu ? x + g_submenu_width - SUBMENU_OFFSET : 717;
-    
+
     int char_width = fontspec_font(fnt)->width;
     w = MAX(w, bmp_string_width(fnt, info->name) + char_width);
 
     // both submenu marker and value? make sure they don't overlap
     if (entry->icon_type == IT_SUBMENU && info->value[0])
         w += 2 * char_width;
-    
+
     // value string too big? move it to the left
     int val_width = bmp_string_width(fnt, info->value);
     int end = w + val_width;
@@ -2831,16 +3341,16 @@ skip_name:
     int rlen = bmp_string_width(fnt, info->rinfo);
     int rinfo_x = x_end - rlen - 35;
     if (rlen) wmax -= rlen + char_width + 35;
-    
+
     // no right info? then make sure there's room for the Q symbol
     else if (entry->children && !in_submenu && !menu_lv_transparent_mode && (entry->priv || entry->select))
     {
         wmax -= 35;
     }
-    
+
     if (end > wmax)
         w -= (end - wmax);
-    
+
     int xval = x + w;
 
     // value overlaps name? show value only (overwrite the name)
@@ -2849,8 +3359,8 @@ skip_name:
         xval = x;
     }
 
-    if (entry->selected && 
-        editing_with_caret(entry) && 
+    if (entry->selected &&
+        editing_with_caret(entry) &&
         caret_position >= (int)strlen(info->value))
     {
         bmp_fill(COLOR_WHITE, xval, y + fontspec_font(fnt)->height - 4, char_width, 2);
@@ -2864,7 +3374,7 @@ skip_name:
         "%s",
         info->value
     );
-    
+
     if(entry->selected &&
        editing_with_caret(entry) &&
        caret_position < (int)strlen(info->value) &&
@@ -2892,9 +3402,9 @@ skip_name:
     {
         // Forward sign for submenus that open with SET
         submenu_key_hint(
-            xval-18 - (info->value[0] ? font_large.width*2 : 0), y + y_icon_offset, 
-            info->warning_level == MENU_WARN_NOT_WORKING ? MENU_FONT_GRAY : 60, 
-            COLOR_BLACK, 
+            xval-18 - (info->value[0] ? font_large.width*2 : 0), y + y_icon_offset,
+            info->warning_level == MENU_WARN_NOT_WORKING ? MENU_FONT_GRAY : 60,
+            COLOR_BLACK,
             ICON_ML_FORWARD
         );
     }
@@ -2936,7 +3446,7 @@ skip_name:
 
         selection_bar_backend(color_left, COLOR_BLACK, xl, y, xc-xl, h-1);
         selection_bar_backend(color_right, COLOR_BLACK, xc, y, x_end-xc, h-1);
-        
+
         // use a pickbox if possible
         if (edit_mode && CAN_HAVE_PICKBOX(entry))
         {
@@ -2951,7 +3461,7 @@ skip_name:
         char help1_buf[MENU_MAX_HELP_LEN];
         char help2_buf[MENU_MAX_HELP_LEN];
         int help_color = 70;
-        
+
         /* overriden help will go in first free slot */
         char* help1 = (char*)entry->help;
         if (entry->help)
@@ -2984,7 +3494,7 @@ skip_name:
             /* pick help line according to selected choice */
             help2 = menu_help_get_line(entry->help2, SELECTED_INDEX(entry), help2_buf);
         }
-        
+
         if (!help2 || !help2[0]) // default help just list the choices
         {
             int num = NUM_CHOICES(entry);
@@ -3012,17 +3522,17 @@ skip_name:
     // if there's a warning message set, display it
     if (entry->selected && info->warning[0])
     {
-        int warn_color = 
-            info->warning_level == MENU_WARN_INFO ? COLOR_GREEN1 : 
-            info->warning_level == MENU_WARN_ADVICE ? COLOR_YELLOW : 
+        int warn_color =
+            info->warning_level == MENU_WARN_INFO ? COLOR_GREEN1 :
+            info->warning_level == MENU_WARN_ADVICE ? COLOR_YELLOW :
             info->warning_level == MENU_WARN_NOT_WORKING ? COLOR_ORANGE : COLOR_WHITE;
-        
+
         int warn_y = audio_meters_are_drawn() ? MENU_HELP_Y_POS : MENU_WARNING_Y_POS;
-        
+
         bmp_fill(MENU_BG_COLOR_HEADER_FOOTER, 10, warn_y, 720, font_med.height);
         print_help_line(warn_color, 10, warn_y, info->warning);
     }
-    
+
     /* from now on, we'll draw the icon only, which should be shifted */
     x += x_font_offset;
     y += y_icon_offset - 1;
@@ -3040,12 +3550,317 @@ skip_name:
     // overriden icon has the highest priority
     if (info->icon)
         menu_draw_icon(x, y, info->icon, info->icon_arg, warn);
-    
+
     if (entry->icon_type == IT_BOOL)
         menu_draw_icon(x, y, info->enabled ? MNI_ON : MNI_OFF, 0, warn);
-    
+
     entry_draw_icon(entry, x, y, info->enabled, warn);
 }
+
+#ifdef CONFIG_5D4
+
+/*
+ * TESTLV13A — BOLLA vs LV input ownership.
+ *
+ * READ ONLY.
+ *
+ * Canon MainCtrl:
+ *
+ *   base                  0x47A4
+ *   current GUI state     0x47A8  (+0x04)
+ *   switch callback       0x47F4  (+0x50)
+ *   buffered count        0x480C  (+0x68)
+ *
+ * Known callback values:
+ *
+ *   FE10A1AB = direct FE10A1AA
+ *   FE10A66B = buffered FE10A66A
+ *
+ * This test NEVER writes any of these addresses.
+ */
+
+#define TESTLV13A_MAINCTRL_GUI_5D4 \
+    ((uint32_t) MEM(0x000047A8))
+
+#define TESTLV13A_SWITCH_SLOT_5D4 \
+    ((uint32_t) MEM(0x000047F4))
+
+#define TESTLV13A_BUFFER_COUNT_5D4 \
+    ((uint32_t) MEM(0x0000480C))
+
+#define TESTLV13A_DIRECT_CB_5D4 \
+    0xFE10A1AB
+
+#define TESTLV13A_BUFFERED_CB_5D4 \
+    0xFE10A66B
+
+struct testlv13a_state_stats_5d4
+{
+    uint32_t samples;
+
+    uint32_t first_slot;
+    uint32_t last_slot;
+
+    uint32_t first_count;
+    uint32_t last_count;
+
+    /*
+     * Canon buffer capacity is 30.
+     * Ignore sentinel/transient values outside 0..30 here.
+     */
+    uint32_t max_valid_count;
+
+    uint32_t direct_samples;
+    uint32_t buffered_samples;
+    uint32_t other_samples;
+
+    uint32_t slot_changes;
+
+    uint32_t last_mainctrl_gui;
+    uint32_t last_gui_mode;
+};
+
+static volatile struct testlv13a_state_stats_5d4
+    testlv13a_shoot_5d4 = { 0 };
+
+static volatile struct testlv13a_state_stats_5d4
+    testlv13a_level_5d4 = { 0 };
+
+static volatile struct testlv13a_state_stats_5d4
+    testlv13a_lv_5d4 = { 0 };
+
+
+/*
+ * TESTLV13B — M1 transition snapshots.
+ *
+ * A = native Electronic Level before fake Q
+ * B = Q committed (CURRENT_GUI_MODE 0x29)
+ * C = immediately after PLAY request
+ * D = PLAY committed
+ * E = ML opening on prepared M1 host
+ *
+ * READ ONLY.
+ */
+struct testlv13b_snapshot_5d4
+{
+    uint32_t valid;
+    uint32_t slot;
+    uint32_t count;
+    uint32_t mainctrl_gui;
+    uint32_t gui_mode;
+    uint32_t level_host;
+    uint32_t lv;
+};
+
+static volatile struct testlv13b_snapshot_5d4
+    testlv13b_a_5d4 = { 0 };
+
+static volatile struct testlv13b_snapshot_5d4
+    testlv13b_b_5d4 = { 0 };
+
+static volatile struct testlv13b_snapshot_5d4
+    testlv13b_c_5d4 = { 0 };
+
+static volatile struct testlv13b_snapshot_5d4
+    testlv13b_d_5d4 = { 0 };
+
+static volatile struct testlv13b_snapshot_5d4
+    testlv13b_e_5d4 = { 0 };
+
+
+/*
+ * TESTLV13C — raw physical MAIN-dial fingerprint.
+ *
+ * Probe point:
+ *   entry of handle_ml_menu_keys()
+ *
+ * Therefore the event is sampled BEFORE TESTLV7C changes
+ * the LiveView 0x61 wrapper into BGMT_WHEEL_LEFT/RIGHT.
+ */
+struct testlv13c_fp_5d4
+{
+    uint32_t n;
+
+    uint32_t logical_left;
+    uint32_t logical_right;
+    uint32_t raw61_main;
+
+    uint32_t last_param;
+    uint32_t last_arg;
+    uint32_t last_obj;
+
+    uint32_t payload_valid;
+    uint32_t w0;
+    uint32_t w1;
+    uint32_t w2;
+};
+
+static volatile struct testlv13c_fp_5d4
+    testlv13c_m1_5d4 = { 0 };
+
+static volatile struct testlv13c_fp_5d4
+    testlv13c_lv_5d4 = { 0 };
+
+
+/*
+ * TESTLV14A — SwitchFromPartner fingerprint.
+ *
+ * Canon dispatcher:
+ *
+ *   slot    0x4D30
+ *   context 0x4D68
+ *
+ * Canon callback:
+ *
+ *   FE10E879
+ *
+ * ABI:
+ *   r0 = selector
+ *   r1 = value
+ *   r2 = context
+ *
+ * Wrapper is STRICT PASS-THROUGH.
+ */
+typedef uint32_t (*testlv14a_switch_cb_5d4_t)(
+    uint32_t selector,
+    uint32_t value,
+    void *context
+);
+
+struct testlv14a_stats_5d4
+{
+    uint32_t n;
+
+    uint32_t sel13;
+    uint32_t sel13_neg;
+    uint32_t sel13_pos;
+
+    uint32_t sel14;
+    uint32_t sel38;
+    uint32_t other;
+
+    uint32_t last_selector;
+    uint32_t last_value;
+    uint32_t last_context;
+};
+
+static volatile struct testlv14a_stats_5d4
+    testlv14a_m1_5d4 = { 0 };
+
+static volatile struct testlv14a_stats_5d4
+    testlv14a_lv_5d4 = { 0 };
+
+static volatile uint32_t
+    testlv14a_installed_5d4 = 0;
+
+static volatile uint32_t
+    testlv14a_lost_5d4 = 0;
+
+static volatile uint32_t
+    testlv14a_last_slot_5d4 = 0;
+
+static volatile uint32_t
+    testlv14a_unexpected_slot_5d4 = 0;
+
+
+/*
+ * TESTLV14B — SwitchFromPartner timeline.
+ *
+ * Phase:
+ *
+ *   1 A = native Electronic Level
+ *   2 B = fake Q sent, Q not committed yet
+ *   3 C = Q committed / PLAY requested
+ *   4 D = PLAY committed, ML not yet open
+ *   5 E = ML open on PLAY host
+ *
+ * The 0x4D30 wrapper remains STRICT PASS-THROUGH.
+ */
+struct testlv14b_phase_stats_5d4
+{
+    uint32_t n;
+    uint32_t sel13;
+    uint32_t sel38;
+    uint32_t other;
+
+    uint32_t last_selector;
+    uint32_t last_value;
+};
+
+static volatile struct testlv14b_phase_stats_5d4
+    testlv14b_a_5d4 = { 0 };
+
+static volatile struct testlv14b_phase_stats_5d4
+    testlv14b_b_5d4 = { 0 };
+
+static volatile struct testlv14b_phase_stats_5d4
+    testlv14b_c_5d4 = { 0 };
+
+static volatile struct testlv14b_phase_stats_5d4
+    testlv14b_d_5d4 = { 0 };
+
+static volatile struct testlv14b_phase_stats_5d4
+    testlv14b_e_5d4 = { 0 };
+
+static volatile uint32_t
+    testlv14b_phase_5d4 = 0;
+
+/*
+ * TESTLV14C — exact SwitchFromPartner event-time GUI-mode buckets.
+ *
+ * CURRENT_GUI_MODE sampled directly in the 0x4D30 callback.
+ */
+struct testlv14c_mode_stats_5d4
+{
+    uint32_t n;
+    uint32_t sel13;
+    uint32_t sel38;
+};
+
+static volatile struct testlv14c_mode_stats_5d4
+    testlv14c_m0_5d4 = { 0 };
+
+static volatile struct testlv14c_mode_stats_5d4
+    testlv14c_m29_5d4 = { 0 };
+
+static volatile struct testlv14c_mode_stats_5d4
+    testlv14c_m2_5d4 = { 0 };
+
+static volatile struct testlv14c_mode_stats_5d4
+    testlv14c_mother_5d4 = { 0 };
+
+static volatile uint32_t
+    testlv14c_first13_mode_5d4 = 0xFFFFFFFF;
+
+static volatile uint32_t
+    testlv14c_first13_phase_5d4 = 0xFFFFFFFF;
+
+static volatile uint32_t
+    testlv14c_first13_value_5d4 = 0;
+
+/*
+ * TESTLV14D — PROP_GUI_STATE captured at exact first selector13.
+ *
+ * READ ONLY:
+ * gui_state is ML's already-registered PROP_GUI_STATE shadow.
+ */
+static volatile int
+    testlv14d_first13_gui_state_5d4 = -1;
+
+
+
+/*
+ * Defined later in the 5D4 M1 code.
+ */
+static int level_host_active_5d4(void);
+
+static void testlv14a_service_5d4(void);
+
+static void
+testlv13c_probe_5d4(struct event *event);
+
+#endif
+
 
 static void
 menu_post_display()
@@ -3059,6 +3874,15 @@ menu_post_display()
             "%s", cfg_preset
         );
     }
+
+#ifdef CONFIG_5D4
+    /*
+     * NS16D2-CLEAN1:
+     *
+     * Old TESTLV14C/D on-screen telemetry removed.
+     * Show GUI Events is now the only active input diagnostic.
+     */
+#endif
 
     if (!CURRENT_GUI_MODE)
     {
@@ -3082,7 +3906,7 @@ menu_post_display()
     {
         bmp_printf(
             FONT(FONT_MED, get_customize_color(), MENU_BG_COLOR_HEADER_FOOTER),
-             5,  MENU_HELP_Y_POS_2, 
+             5,  MENU_HELP_Y_POS_2,
                 //~ CUSTOMIZE_MODE_HIDING ? "Press SET to show/hide items you don't use.                 " :
                 //~ CUSTOMIZE_MODE_MYMENU ? "Press SET to choose your favorite items for MyMenu.         " : ""
                 "Press SET to choose MyMenu items or hide what you don't use."
@@ -3100,14 +3924,14 @@ menu_entry_process(
     int only_selected
 )
 {
-    // fill in default text, warning checks etc 
+    // fill in default text, warning checks etc
     static struct menu_display_info info;
     entry_default_display_info(entry, &info);
     info.x = x;
     info.y = y;
     info.x_val = x + 20 * ABS(menu->split_pos);
     info.can_custom_draw = menu != my_menu && menu != mod_menu && !menu_lv_transparent_mode;
-    
+
     // display icon (only the first icon is drawn)
     icon_drawn = 0;
 
@@ -3120,9 +3944,9 @@ menu_entry_process(
             char default_value[MENU_MAX_VALUE_LEN];
             if (editing_with_caret(entry))
                 snprintf(default_value, MENU_MAX_VALUE_LEN, "%s", info.value);
-            
+
             entry->update(entry, &info);
-            
+
             if (editing_with_caret(entry))
                 snprintf(info.value, MENU_MAX_VALUE_LEN, "%s", default_value);
         }
@@ -3130,10 +3954,10 @@ menu_entry_process(
         // menu->update asked to draw the entire screen by itself? stop drawing right now
         if (info.custom_drawing == CUSTOM_DRAW_THIS_MENU)
             return 0;
-        
+
         if (info.custom_drawing == CUSTOM_DRAW_DO_NOT_DRAW)
             menu_redraw_cancel = 1;
-        
+
         // print the menu on the screen
         if (info.custom_drawing == CUSTOM_DRAW_DISABLE)
             entry_print(info.x, info.y, info.x_val - x, h, entry, &info, IS_SUBMENU(menu));
@@ -3145,7 +3969,7 @@ menu_entry_process(
 /*
  * Dynamic menus
  * (My Menu / Recent menu, Modified menu)
- * 
+ *
  */
 
 static void
@@ -3173,7 +3997,7 @@ dyn_menu_add_entry(struct menu *dyn_menu, struct menu_entry *entry, struct menu_
     dyn_entry->hidden = 0;
     dyn_entry->jhidden = 0;
     dyn_entry->starred = 0;
-    
+
     // update split position
     menu_update_split_pos(dyn_menu, dyn_entry);
 }
@@ -3189,11 +4013,11 @@ static int mod_menu_select_func(struct menu_entry * entry)
 {
     if (config_var_was_changed(entry->priv))
         return 1;
-    
+
     /* don't delete currently selected entry */
     if (mod_menu->selected && entry == mod_menu_selected_entry)
         return 1;
-    
+
     /* anything from submenu was changed? */
     if (entry->children)
     {
@@ -3207,7 +4031,7 @@ static int mod_menu_select_func(struct menu_entry * entry)
             }
         }
     }
-    
+
     return 0;
 }
 
@@ -3249,26 +4073,26 @@ dyn_menu_rebuild(struct menu * dyn_menu, int (*select_func)(struct menu_entry * 
         {
             if (entry->shidden)
                 continue;
-            
+
             if (select_func(entry))
             {
                 if (i >= max_placeholders) // too many items in our dynamic menu
                     return 0; // whoops
-                
+
                 dyn_menu_add_entry(dyn_menu, entry, &placeholders[i]);
                 i++;
             }
-            
+
             // any submenu?
             if (entry->children)
             {
-                int should_expand = 
+                int should_expand =
                     expand_submenus == DYN_MENU_EXPAND_ALL_SUBMENUS ||
                     (expand_submenus == DYN_MENU_EXPAND_ONLY_ACTIVE_SUBMENUS && !(IS_ML_PTR(entry->priv) && !MENU_INT(entry)));
-                
+
                 if (!should_expand)
                     continue;
-                
+
                 struct menu * submenu = menu_find_by_name(entry->name, ICON_ML_SUBMENU);
                 if (submenu)
                 {
@@ -3278,7 +4102,7 @@ dyn_menu_rebuild(struct menu * dyn_menu, int (*select_func)(struct menu_entry * 
                         {
                             if (i >= max_placeholders) // too many items in our dynamic menu
                                 return 0; // whoops
-                            
+
                             dyn_menu_add_entry(dyn_menu, e, &placeholders[i]);
                             i++;
                         }
@@ -3287,7 +4111,7 @@ dyn_menu_rebuild(struct menu * dyn_menu, int (*select_func)(struct menu_entry * 
             }
         }
     }
-    
+
     for ( ; i < max_placeholders; i++)
     {
         struct menu_entry * dyn_entry = &(placeholders[i]);
@@ -3300,7 +4124,7 @@ dyn_menu_rebuild(struct menu * dyn_menu, int (*select_func)(struct menu_entry * 
         dyn_entry->select_Q = 0;
         dyn_entry->update = 0;
     }
-    
+
     return 1; // success
 }
 
@@ -3361,7 +4185,7 @@ static void junkie_menu_rebuild(int min_items, int * count_max, int * count_my, 
             (*count_my_next) += count;
         }
     }
-    
+
     (*count_my_next) += (*count_my);
 }
 
@@ -3429,7 +4253,7 @@ static int mod_menu_rebuild()
     }
 
     mod_menu_dirty = 0;
-    
+
     mod_menu_selected_entry = get_selected_menu_entry(mod_menu);
 
     /* mod_menu_selected_entry must be from the regular menu (not the dynamic one) */
@@ -3437,9 +4261,9 @@ static int mod_menu_rebuild()
     {
         mod_menu_selected_entry = entry_find_by_name(mod_menu_selected_entry->parent_menu->name, mod_menu_selected_entry->name);
     }
-    
+
     int ok = dyn_menu_rebuild(mod_menu, mod_menu_select_func, mod_menu_placeholders, COUNT(mod_menu_placeholders), DYN_MENU_EXPAND_ONLY_ACTIVE_SUBMENUS);
-    
+
     /* make sure the selection doesn't move because of updating */
     if (mod_menu->selected && mod_menu_selected_entry)
     {
@@ -3452,12 +4276,12 @@ static void
 menu_display(
     struct menu * menu,
     int         x,
-    int         y, 
+    int         y,
     int only_selected
 )
 {
     struct menu_entry * entry = menu->children;
-    
+
     //hide upper menu for vscroll
     int pos = get_menu_selected_pos(menu);
     int num_visible = get_menu_visible_count(menu);
@@ -3469,7 +4293,7 @@ menu_display(
 
     /* if the menu items does not exceed max count by too much (e.g. 12 instead of 11),
      * prefer to squeeze them vertically in order to avoid scrolling. */
-    
+
     /* but if we can't avoid scrolling, don't squeeze */
     if (num_visible > ideal_num_items + 1)
     {
@@ -3483,9 +4307,9 @@ menu_display(
     {
         menu->scroll_pos = 0;
     }
-    
+
     int extra_spacing = (target_height - natural_height);
-    
+
     /* don't stretch too much */
     extra_spacing = MIN(extra_spacing, 2 * num_visible);
 
@@ -3503,7 +4327,7 @@ menu_display(
     scroll_pos = MAX(scroll_pos, pos - num_visible);
     scroll_pos = MIN(scroll_pos, pos - 1);
     menu->scroll_pos = scroll_pos;
-    
+
     for(int i=0;i<scroll_pos;i++){
         while(!is_visible(entry)) entry = entry->next;
         entry = entry->next;
@@ -3539,17 +4363,17 @@ menu_display(
                     D = D + 2*dy;
                 }
             }
-            
+
             // display current entry
             int ok = menu_entry_process(menu, entry, x, y, font_large.height + local_spacing, only_selected);
-            
+
             // entry asked for custom draw? stop here
             if (!ok)
                 goto end;
-            
+
             // move down for next item
             y += font_large.height + local_spacing;
-            
+
             i++;
         }
 
@@ -3611,7 +4435,7 @@ static char* junkie_get_shortname(struct menu_display_info * info, int fnt, int 
         else if (startswith(info->name, "LV Display")) skip = 10;
         else if (startswith(info->name, "LV")) skip = 2;
         else if (startswith(info->name, "ML")) skip = 2;
-        
+
         // keep the first letter from the skipped word
         char abbr[4] = "";
         if (skip > 2)
@@ -3637,7 +4461,7 @@ static char* junkie_get_shortname(struct menu_display_info * info, int fnt, int 
         sname[i] = c;
         i++;
     }
-    
+
     return sname;
 }
 
@@ -3675,7 +4499,7 @@ static char* junkie_get_shortvalue(struct menu_display_info * info, int fnt, int
         svalue[i] = c;
         i++;
     }
-    
+
     return svalue;
 }
 
@@ -3722,7 +4546,7 @@ entry_print_junkie(
     int fg = 65;
     int bg = 45;
 
-    if (info->warning_level == MENU_WARN_NOT_WORKING) 
+    if (info->warning_level == MENU_WARN_NOT_WORKING)
     {
         if (info->enabled)
         {
@@ -3741,7 +4565,7 @@ entry_print_junkie(
         fg = COLOR_BLACK;
         if (customize_mode) bg = 60;
     }
-    
+
     w -= 2;
     x += 1;
     h -= 1;
@@ -3749,7 +4573,7 @@ entry_print_junkie(
     if (sel) // display the full selected entry normally
     {
         entry_print(MENU_OFFSET, 390, 330, font_large.height, entry, info, 0);
-        
+
         // brighten the selection
         if (bg == COLOR_GREEN1) bg = COLOR_GREEN2;
         else if (bg == COLOR_DARK_GREEN1_MOD) bg = COLOR_DARK_GREEN2_MOD;
@@ -3771,16 +4595,16 @@ entry_print_junkie(
     //~ bmp_draw_rect(bg, x+2, y+2, w-4, h-4);
 
     char* shorttext = junkie_get_shorttext(info, fnt, maxlen);
-    
+
     bmp_printf(
         fnt,
-        x + (w - bmp_string_width(fnt, shorttext)) / 2 + 2, 
+        x + (w - bmp_string_width(fnt, shorttext)) / 2 + 2,
         y + (h - fontspec_height(fnt)) / 2,
         "%s", shorttext
     );
 
     // selection bar params
-    
+
     // selection bar
     int selc = sel ? COLOR_WHITE : COLOR_BLACK; //menu_selected ? COLOR_BLUE : entry->selected ? COLOR_BLACK : COLOR_BLACK;
     bmp_draw_rect_chamfer(selc, x, y, w, h, 3, 0);
@@ -3788,7 +4612,7 @@ entry_print_junkie(
     bmp_draw_rect_chamfer(selc, x+2, y+2, w-4, h-4, 2, 1);
     bmp_draw_rect_chamfer(COLOR_BLACK, x+3, y+3, w-6, h-6, 2, 1);
     //~ draw_line(x, y+h+1, x+w, y+h+1, selc);
-    
+
     // round corners
     /*
     bmp_putpixel(x+3, y+3, selc);
@@ -3817,12 +4641,12 @@ menu_entry_process_junkie(
     struct menu * menu,
     struct menu_entry * entry,
     int         x,
-    int         y, 
+    int         y,
     int         w,
     int         h
 )
 {
-    // fill in default text, warning checks etc 
+    // fill in default text, warning checks etc
     static struct menu_display_info info;
     entry_default_display_info(entry, &info);
     info.x = 0;
@@ -3862,10 +4686,10 @@ menu_entry_move(
 static int junkie_get_selection_y(struct menu * menu, int* h)
 {
     int num = get_menu_visible_count(menu);
-    
+
     int space_left = 330;
     *h = space_left / num;
-    
+
     int y = 0;
 
     for (struct menu_entry * entry = menu->children; entry; entry = entry->next)
@@ -3916,7 +4740,7 @@ menu_display_junkie(
 )
 {
     int num = get_menu_visible_count(menu);
-    
+
     int h = 330 / num;
     int space_left = 330;
 
@@ -3928,10 +4752,10 @@ menu_display_junkie(
         if (is_visible(entry))
         {
             //~ int h = font_large.height - 3;
-            
+
             // display current entry
             int ok = menu_entry_process_junkie(menu, entry, x, y, w, h);
-            
+
             // entry asked for custom draw? stop here
             if (!ok) break;
 
@@ -3975,7 +4799,7 @@ show_hidden_items(struct menu * menu, int force_clear)
             }
         }
         STR_APPEND(hidden_msg, customize_mode ? "." : " (Prefs->Customize).");
-        
+
         unsigned maxlen = bmp_strlen_clipped(FONT_MED, hidden_msg, 700);
         if (strlen(hidden_msg) > maxlen)
         {
@@ -3989,8 +4813,8 @@ show_hidden_items(struct menu * menu, int force_clear)
         {
             bmp_fill(COLOR_BLACK, 0, hidden_pos_y, 720, 19);
             bmp_printf(
-                SHADOW_FONT(FONT(FONT_MED, customize_mode ? MENU_WARNING_COLOR : COLOR_ORANGE , MENU_BG_COLOR_HEADER_FOOTER)), 
-                 10, hidden_pos_y, 
+                SHADOW_FONT(FONT(FONT_MED, customize_mode ? MENU_WARNING_COLOR : COLOR_ORANGE , MENU_BG_COLOR_HEADER_FOOTER)),
+                 10, hidden_pos_y,
                  hidden_msg
             );
         }
@@ -3999,15 +4823,15 @@ show_hidden_items(struct menu * menu, int force_clear)
 
 static void
 show_vscroll(struct menu * parent){
-    
+
     if (edit_mode)
         return;
-    
+
     int pos = get_menu_selected_pos(parent);
     int max = get_menu_visible_count(parent);
 
     int menu_len = MENU_LEN;
-    
+
     if(max > menu_len + 1){
         int y_lo = 44;
         int h = submenu_level ? 378 : 385;
@@ -4015,7 +4839,7 @@ show_vscroll(struct menu * parent){
         int y = y_lo + ((h - size) * (pos-1) / (max-1));
         int x = MIN(360 + g_submenu_width/2, 720-3);
         if (submenu_level) x -= 6;
-        
+
         bmp_fill(COLOR_BLACK, x-2, y_lo, 6, h);
         bmp_fill(MENU_BAR_COLOR, x, y, 3, size);
     }
@@ -4035,7 +4859,7 @@ void menus_display(
 
     if (my_menu_dirty)
         my_menu_rebuild();
-    
+
     if (mod_menu_dirty)
         mod_menu_rebuild();
 
@@ -4058,11 +4882,11 @@ void menus_display(
             edit_mode = 1;
         }
     }
-    
+
     advanced_mode = submenu ? submenu->advanced : 1;
 
     if (junkie_mode) junkie_sync_selection();
-    
+
     #ifdef SUBMENU_DEBUG_JUNKIE
     struct menu * junkie_sub = 0;
     if (junkie_mode == 2)
@@ -4089,10 +4913,10 @@ void menus_display(
             continue;
         num_tabs++;
     }
-    
+
     int x = orig_x + junkie_mode ? 2 : 150;
     int icon_spacing = junkie_mode ? 716 / num_tabs : (720 - 150) / num_tabs;
-    
+
     int bgs = COLOR_BLACK;
     int bgu = MENU_BG_COLOR_HEADER_FOOTER;
     int fgu = COLOR_GRAY(35);
@@ -4102,7 +4926,7 @@ void menus_display(
 
     bmp_fill(bgu, orig_x, y, 720, 42);
     //~ bmp_fill(fgu, orig_x, y+42, 720, 2);
-    
+
     for( ; menu ; menu = menu->next )
     {
         if (!menu_has_visible_items(menu) && !menu->selected)
@@ -4111,7 +4935,7 @@ void menus_display(
             continue;
         int fg = menu->selected ? fgs : fgu;
         int bg = menu->selected ? bgs : bgu;
-        
+
         if (!menu_lv_transparent_mode)
         {
             if (menu->selected)
@@ -4128,7 +4952,7 @@ void menus_display(
                 //~ else
                 if (!junkie_mode)
                     bmp_printf(FONT(FONT_CANON, fg, NO_BG_ERASE), 5, y, "%s", menu->name);
-                
+
                 int x1 = x - 1;
                 int x2 = x1 + icon_spacing + 2;
 
@@ -4154,7 +4978,7 @@ void menus_display(
                 //~ draw_line(x2, y+5, x2-4, y+1, fgu);
                 //~ draw_line(x1, y+4, x1+4, y, fgu);
                 //~ draw_line(x2, y+4, x2-4, y, fgu);
-                
+
                 draw_line(x1, y+2, x1, y+3, bgu);
                 draw_line(x1+1, y+2, x1+1, y+2, bgu);
 
@@ -4163,17 +4987,17 @@ void menus_display(
             }
             x += icon_spacing;
         }
-        
+
         if (submenu) continue;
-        
+
         if (junkie_mode && !edit_mode && !menu_lv_transparent_mode)
         {
             struct menu * mn = menu;
-            
+
             #ifdef SUBMENU_DEBUG_JUNKIE
             if (junkie_sub && mn == my_menu) mn = junkie_sub;
             #endif
-            
+
             menu_display_junkie(
                 mn,
                 x - icon_spacing,
@@ -4186,27 +5010,27 @@ void menus_display(
             menu_display(
                 menu,
                 orig_x + MENU_OFFSET,
-                y + 55, 
+                y + 55,
                 edit_mode ? 1 : 0
             );
-            
+
             show_vscroll(menu);
             show_hidden_items(menu, 0);
         }
     }
-    
+
     // debug
     //~ if (junkie_mode)
         //~ draw_line(0, 55 + junkie_selection_pos_y, 720, 55 + junkie_selection_pos_y, COLOR_BLUE);
-    
+
     if (submenu)
     {
         //~ dim_screen(43, COLOR_BLACK, 0, 45, 720, 480-45-50);
-        
+
         submenu_display(submenu);
         show_vscroll(submenu);
     }
-    
+
     give_semaphore( menu_sem );
 }
 
@@ -4237,7 +5061,7 @@ submenu_display(struct menu *submenu)
 
     int count = get_menu_visible_count(submenu);
     int h = submenu->submenu_height ? submenu->submenu_height : submenu_default_height(count);
-        
+
     int w = submenu->submenu_width  ? submenu->submenu_width : 600;
 
     // submenu promoted to pickbox? expand the pickbox by default
@@ -4250,14 +5074,14 @@ submenu_display(struct menu *submenu)
             h = MAX(h, submenu_default_height(num_choices) + 7);
         }
     }
-    
+
     w = MIN(w, 720 - 10);
-    
+
     g_submenu_width = w;
     int bx = (720 - w)/2;
     int by = (480 - h)/2 - 30;
     by = MAX(by, 3);
-    
+
     // submenu header
     if (
             (submenu->children && IS_SINGLE_ITEM_SUBMENU_ENTRY(submenu->children) && edit_mode) // promoted submenu
@@ -4276,7 +5100,7 @@ submenu_display(struct menu *submenu)
 /* gradient experiments
         for (int i = 0; i < 3; i++)
             bmp_draw_rect(38 + i,  bx-i,  by-i, w+i*2, h+i*2);
-        
+
         for (int i = 3; i < 7; i++)
             bmp_draw_rect(42,  bx-i,  by-i, w+i*2, h+i*2);
 
@@ -4285,7 +5109,7 @@ submenu_display(struct menu *submenu)
 
         for (int i = 10; i < 15; i++)
             bmp_draw_rect(COLOR_BLACK,  bx-i,  by-i, w+i*2, h+i*2);
-*/            
+*/
 
         submenu_key_hint(720 - bx - 45, by + 5, COLOR_WHITE, MENU_BG_COLOR_HEADER_FOOTER, ICON_ML_Q_BACK);
     }
@@ -4373,7 +5197,7 @@ menu_entry_customize_toggle(
     {
         menu_entry_showhide_toggle(menu, entry); // keep the star flag
     }
-    
+
     if (!entry->starred && !HAS_CURRENT_HIDDEN_FLAG(entry)) // normal -> starred
     {
         int ok = menu_entry_star_toggle(entry);
@@ -4510,7 +5334,7 @@ void menu_entry_select(
             }
             else if (entry->edit_mode & EM_SHOW_LIVEVIEW)
             {
-                
+
                 if (lv) menu_lv_transparent_mode = !menu_lv_transparent_mode;
                 else edit_mode = !edit_mode;
             }
@@ -4579,7 +5403,7 @@ void menu_move(
 
     if( !menu )
         return;
-    
+
     take_semaphore( menu_sem, 0 );
 
     // Deselect the current one
@@ -4612,10 +5436,10 @@ void menu_move(
     // Select the new one (which might be the same)
     menu->selected      = 1;
     menu_first_by_icon = menu->icon;
-    
+
     /* rebuild the modified settings menu */
     mod_menu_dirty = 1;
-    
+
     give_semaphore( menu_sem );
 }
 
@@ -4631,7 +5455,7 @@ void menu_entry_move(
         return;
 
     take_semaphore( menu_sem, 0 );
-    
+
     if (!menu_has_visible_items(menu))
     {
         give_semaphore( menu_sem );
@@ -4652,7 +5476,7 @@ void menu_entry_move(
         give_semaphore( menu_sem );
         return;
     }
-    
+
     // Deslect the current one
     entry->selected = 0;
 
@@ -4681,14 +5505,14 @@ void menu_entry_move(
 
     // Select the new one, which might be the same as the old one
     entry->selected = 1;
-    
+
     if (!menu_lv_transparent_mode)
     {
         /* reset caret_position */
         /* don't reset it when LV is behind our menu, since in this case we usually want to edit many similar fields */
         caret_position = entry->unit == UNIT_TIME ? 1 : 0;
     }
-    
+
     give_semaphore( menu_sem );
 
     if (junkie_mode && menu->selected)
@@ -4704,7 +5528,7 @@ void menu_entry_move(
 static void menu_make_sure_selection_is_valid()
 {
     struct menu * menu = get_current_menu_or_submenu();
- 
+
     // current menu has any valid items in current mode?
     if (!menu_has_visible_items(menu))
     {
@@ -4736,6 +5560,8 @@ static void menu_make_sure_selection_is_valid()
 
 CONFIG_INT("menu.upside.down", menu_upside_down, 0);
 
+
+
 static void
 menu_redraw_do()
 {
@@ -4746,7 +5572,14 @@ menu_redraw_do()
         return;
     if (sensor_cleaning)
         return;
-    if (gui_state == GUISTATE_MENUDISP)
+    /*
+     * TESTLV6:
+     * the LV no-host menu deliberately does not own a Canon dialog.
+     */
+    if (
+        gui_state == GUISTATE_MENUDISP &&
+        !testlv6_lv_menu_no_host_5d4
+    )
         return;
 
     if (menu_help_active)
@@ -4791,7 +5624,7 @@ menu_redraw_do()
                 menu_zebras_mirror_dirty = 1;
             }
             */
-            
+
             if (hist_countdown == 0 && !should_draw_zoom_overlay())
                 draw_histogram_and_waveform(0); // too slow
             else
@@ -4802,16 +5635,16 @@ menu_redraw_do()
             bmp_fill(COLOR_BLACK, 0, 40, 720, 400 );
         }
         //~ prev_z = z;
-        
-        menus_display( menus, 0, 0 ); 
+
+        menus_display( menus, 0, 0 );
 
         if (!menu_lv_transparent_mode && !SUBMENU_OR_EDIT && !junkie_mode)
         {
             if (is_menu_active("Help"))
                 menu_show_version();
         }
-        
-        if (menu_lv_transparent_mode) 
+
+        if (menu_lv_transparent_mode)
         {
             draw_ml_topbar();
             draw_ml_bottombar();
@@ -4820,10 +5653,12 @@ menu_redraw_do()
 
         if (beta_should_warn())
             draw_beta_warning();
-        
+
         #ifdef CONFIG_CONSOLE
         console_draw_from_menu();
         #endif
+
+
 
         if (DOUBLE_BUFFERING)
         {
@@ -4867,10 +5702,10 @@ menu_redraw_do()
         //~ update_stuff();
         lens_display_set_dirty();
     }
-    
+
     bmp_on();
 
-#ifdef FEATURE_COLOR_SCHEME  
+#ifdef FEATURE_COLOR_SCHEME
     if (!bmp_color_scheme)
     {
         // adjust some colors for better contrast
@@ -4888,10 +5723,63 @@ menu_redraw_do()
     }
 #endif
 
-    #ifdef CONFIG_VXWORKS   
-    set_ml_palette();    
+    #ifdef CONFIG_VXWORKS
+    set_ml_palette();
     #endif
     ml_refresh_display_needed = 1;
+
+#ifdef CONFIG_5D4
+    /*
+     * TESTLV6:
+     *
+     * Layer1 is already active from the frozen Canon-GUI curtain.
+     * Replace that frozen frame with the completed ML menu frame.
+     *
+     * test147_5d4_gdraw_active also prevents the background RGBA
+     * refresh task from publishing this indexed menu into layer0.
+     */
+    if (
+        testlv6_lv_menu_no_host_5d4 &&
+        menu_shown
+    )
+    {
+        int z31y_publish_rc = -1;
+
+        if (gd5d4_z31y_entry_scope_now())
+        {
+            /*
+             * G6B:
+             * build the invisible menu backbuffer concurrently with
+             * READY-driven Zebra updates on the visible surface.
+             */
+            z31y_publish_rc =
+                testlv6_publish_menu_layer1_5d4();
+        }
+        else
+        {
+            /*
+             * Preserve previous serialization after entry.
+             */
+            gd5d4_g3_menu_lock_wait_start();
+
+            BMP_LOCK(
+                gd5d4_g3_menu_lock_acquired();
+
+                z31y_publish_rc =
+                    testlv6_publish_menu_layer1_5d4();
+
+                gd5d4_g3_menu_publish_return(
+                    z31y_publish_rc
+                );
+            )
+
+            gd5d4_g3_menu_lock_released();
+        }
+
+        if (z31y_publish_rc == 0)
+            ml_refresh_display_needed = 0;
+    }
+#endif
 }
 
 void menu_benchmark()
@@ -4914,6 +5802,212 @@ void menu_benchmark()
 static int menu_ensure_canon_dialog()
 {
 #ifndef CONFIG_VXWORKS
+#ifdef CONFIG_5D4
+    /*
+     * TESTLV6:
+     *
+     * No Canon backing dialog exists by design.
+     * Return before both the dialog validity check and the
+     * CONFIG_MENU_TIMEOUT_FIX SetGUIRequestMode() refresh.
+     */
+    if (
+        testlv6_lv_menu_no_host_5d4 &&
+        (
+            gui_menu_shown() ||
+            lv_5d4
+        )
+    )
+    {
+        /*
+         * TESTGM17C-A:
+         *
+         * Normal shooting is backed by Canon PLAY, not Q.
+         * No keepalive is required or permitted here.
+         *
+         * If PLAY ownership disappears unexpectedly, fail the
+         * normal ML lifecycle rather than leaving shooting wheels
+         * active beneath ML.
+         */
+        if (
+            !lv_5d4 &&
+            testns16b_shoot_copycat_active_5d4
+        )
+        {
+            return
+                (CURRENT_GUI_MODE == GUIMODE_PLAY)
+                    ? 1
+                    : 0;
+        }
+
+        /*
+         * TESTGM18B-A:
+         *
+         * LiveView now uses persistent Canon GUI host 0x4A.
+         * HW GM18A4 proved:
+         *
+         *   - moving LiveView continues
+         *   - no visible Canon dialog
+         *   - Tv/Av remain isolated
+         *   - no timeout beyond 30 s
+         *
+         * Therefore no keepalive is required.
+         *
+         * Safety invariant:
+         * if ownership unexpectedly leaves 0x4A while ML is
+         * visible, fail menu validation rather than exposing
+         * active shooting wheels underneath ML.
+         */
+        if (lv_5d4)
+        {
+            /*
+             * TESTGM18F-C1:
+             *
+             * HW proof:
+             *
+             *   naked 0x4A natural lifetime:
+             *       5 s  -> owned
+             *       7 s  -> expired
+             *
+             *   one same-state refresh at +4 s:
+             *       7 s  -> owned
+             *       9 s  -> owned
+             *       11 s -> expired
+             *
+             *   periodic same-state refresh every ~2 s:
+             *       ownership retained >60 s
+             *
+             * Therefore 0x4A is a renewable Canon/MPU lease.
+             */
+
+            /*
+             * Safety invariant:
+             * never leave ML visible if Canon has already
+             * relinquished wheel ownership.
+             */
+            if (CURRENT_GUI_MODE != 0x4A)
+            {
+                /* R26W: observe loss of LV host only. */
+                if (gd5d4_r26w_arm)
+                    gd5d4_r26w_guard_hits++;
+                /*
+                 * Safety invariant:
+                 * Canon lost 0x4A wheel ownership.
+                 */
+                return 0;
+            }
+
+            /*
+             * Root DELETE has synchronously armed teardown.
+             *
+             * Keep validation successful during close, but
+             * absolutely forbid another same-state renewal.
+             */
+            if (testlv15d_q_host_exit_armed_5d4)
+                return 1;
+
+            unsigned int now =
+                (unsigned int)get_ms_clock();
+
+            unsigned int age =
+                now - testlv15d_q_host_last_refresh_ms_5d4;
+
+            if (
+                testlv15d_q_host_last_refresh_ms_5d4 == 0 ||
+                age >= 2000
+            )
+            {
+                /*
+                 * Final race check immediately before the
+                 * Canon/MPU request.
+                 */
+                if (testlv15d_q_host_exit_armed_5d4)
+                    return 1;
+
+                SetGUIRequestMode(0x4A);
+
+                testlv15d_q_host_last_refresh_ms_5d4 =
+                    now;
+            }
+
+            return 1;
+        }
+
+        /*
+         * TESTLV15D-B — periodic Q-host keepalive.
+         *
+         * TESTLV15D-A HW proof:
+         *
+         *   native timeout ~= 10 s
+         *   one refresh at +5 s moved timeout to ~= 15 s
+         *
+         * Therefore SetGUIRequestMode(0x29) really refreshes
+         * Canon/MPU Quick-Control lifetime.
+         *
+         * Keep it alive every ~2 seconds, matching the existing
+         * CONFIG_MENU_TIMEOUT_FIX cadence used by ML for other
+         * Canon dialogs.
+         */
+
+        /*
+         * Safety invariant:
+         *
+         * ML wheel isolation depends on Canon Q ownership.
+         *
+         * If Q host disappears unexpectedly, do NOT leave ML
+         * visible with shooting wheels active underneath it.
+         * Return failure and let the normal ML lifecycle close.
+         */
+        if (CURRENT_GUI_MODE != 0x29)
+            return 0;
+
+        /*
+         * TESTNS16E-RC4:
+         * root DELETE already requested host teardown.
+         *
+         * Keep this menu validation successful during the
+         * close handoff, but do not renew Canon Q.
+         */
+        if (testlv15d_q_host_exit_armed_5d4)
+            return 1;
+
+        unsigned int now =
+            (unsigned int) get_ms_clock();
+
+        unsigned int age =
+            now - testlv15d_q_host_last_refresh_ms_5d4;
+
+        if (
+            testlv15d_q_host_last_refresh_ms_5d4 == 0 ||
+            age >= 2000
+        )
+        {
+            /*
+             * Same-state MPU keepalive.
+             *
+             * No fake Q.
+             * No PLAY.
+             * No XIMR operation.
+             */
+            /*
+             * TESTNS16E-RC4:
+             * final check immediately before the MPU request.
+             */
+            if (testlv15d_q_host_exit_armed_5d4)
+                return 1;
+
+            SetGUIRequestMode(0x29);
+
+            testlv15d_q_host_last_refresh_ms_5d4 =
+                now;
+        }
+
+        return 1;
+    }
+
+    /* TEST239: no-host shooting has no Canon backing dialog. */
+    if (!lv_5d4 && CURRENT_GUI_MODE == 0 && gui_menu_shown())
+        return 1;
+#endif
     if (CURRENT_GUI_MODE != GUIMODE_ML_MENU && CURRENT_GUI_MODE != GUIMODE_PLAY)
     {
         if (redraw_flood_stop)
@@ -4928,7 +6022,11 @@ static int menu_ensure_canon_dialog()
     // apparently it's the MPU that decides to turn off the underlying Canon dialog
     // so we have to keep poking it to stay awake
     static int last_refresh = 0;
+#ifdef CONFIG_5D4
+    if (lv_5d4 && should_run_polling_action(2000, &last_refresh))
+#else
     if (lv && should_run_polling_action(2000, &last_refresh))
+#endif
     {
         SetGUIRequestMode(GUIMODE_ML_MENU);
     }
@@ -4965,15 +6063,30 @@ menu_redraw_task()
             //DryosDebugMsg(0, 15, "*fec8: 0x%x", *(int *)0xfec8);
             //clrscr();
         }
-        
+
         if (gui_menu_shown())
         {
             if (get_halfshutter_pressed())
             {
-                /* close menu on half-shutter */
-                /* (the event is not always caught by the key handler) */
-                DryosDebugMsg(0, 15, "halfshutter, skipping, menu_redraw_do");
+                /*
+                 * TESTHS2A:
+                 *
+                 * Keep the historical physical-state fallback,
+                 * but never issue a second gui_sem toggle if the
+                 * key handler already requested this close.
+                 */
+#ifdef CONFIG_5D4
+                if (!tesths2a_halfshutter_close_armed_5d4)
+                {
+                    gd5d4_r27e_note(1U);
+                    gd5d4_r26y_capture(1U, 0);
+                    tesths2a_halfshutter_close_armed_5d4 = 1;
+                    tesths5a_halfshutter_teardown_5d4 = 1;
+                    gui_stop_menu();
+                }
+#else
                 gui_stop_menu();
+#endif
                 continue;
             }
 
@@ -4983,13 +6096,38 @@ menu_redraw_task()
             {
                 /* didn't work, close ML menu */
                 DryosDebugMsg(0, 15, "canon dialog, skipping, menu_redraw_do");
+                gd5d4_r27e_note(3U);
                 gui_stop_menu();
                 continue;
             }
-            
+
             if (!menu_redraw_blocked)
             {
+#ifdef CONFIG_5D4
+                /*
+                 * GD-D6-ZEBRA31Y-G6B-PARALLEL-BACKBUFFER
+                 *
+                 * During strict Zebra-only ML entry, allow the menu
+                 * task to build its indexed frame without monopolizing
+                 * BMP_LOCK.
+                 *
+                 * Zebra continues updating the already-visible RGBA
+                 * surface.  The menu publisher prepares the invisible
+                 * backbuffer and serializes only the final present.
+                 *
+                 * Every other 5D4 redraw keeps the historical lock.
+                 */
+                if (gd5d4_z31y_entry_scope_now())
+                {
+                    menu_redraw_do();
+                }
+                else
+                {
+                    BMP_LOCK( menu_redraw_do(); )
+                }
+#else
                 menu_redraw_do();
+#endif
             }
         }
     }
@@ -5061,7 +6199,7 @@ static struct menu * get_current_submenu()
 {
     struct menu_entry * entry = get_selected_menu_entry(0);
     if (!entry) return 0;
-    
+
     for(int level = submenu_level; level > 1; level--)
     {
         for(entry = entry->children ; entry ; entry = entry->next )
@@ -5169,11 +6307,550 @@ int handle_ml_menu_touch(struct event * event)
 }
 #endif
 
-int
-handle_ml_menu_keys(struct event * event) 
+#ifdef CONFIG_5D4
+
+/*
+ * TESTLV13C.
+ *
+ * Observe MAIN-dial candidates only.
+ *
+ * Context A — M1:
+ *     Canon PLAY host is committed:
+ *         CURRENT_GUI_MODE == GUIMODE_PLAY
+ *
+ * Context B — TESTLV6:
+ *     dedicated LV no-host menu:
+ *         testlv6_lv_menu_no_host_5d4 != 0
+ *
+ * No event fields are modified here.
+ */
+
+#define TESTLV14A_SWITCH_SLOT_5D4 \
+    (*(volatile uintptr_t *)0x00004D30)
+
+#define TESTLV14A_CANON_SWITCH_CB_5D4 \
+    ((uintptr_t)0xFE10E879)
+
+
+static testlv14a_switch_cb_5d4_t
+    testlv14a_original_5d4 = 0;
+
+
+/*
+ * TESTLV14A callback.
+ *
+ * Absolutely no:
+ *   XIMR
+ *   file I/O
+ *   NotifyBox
+ *   GUI mode changes
+ *   property changes
+ *
+ * Record a few integers, then forward unchanged.
+ */
+static uint32_t
+testlv14a_switch_wrapper_5d4(
+    uint32_t selector,
+    uint32_t value,
+    void *context
+)
 {
+    volatile struct testlv14a_stats_5d4 *st = 0;
+
+    /*
+     * TESTLV14C:
+     * sample CURRENT_GUI_MODE at exact SwitchFromPartner time.
+     *
+     * READ ONLY.
+     */
+    {
+        uint32_t mode =
+            (uint32_t) CURRENT_GUI_MODE;
+
+        volatile struct testlv14c_mode_stats_5d4 *mst;
+
+        if (mode == 0)
+        {
+            mst = &testlv14c_m0_5d4;
+        }
+        else if (mode == 0x29)
+        {
+            mst = &testlv14c_m29_5d4;
+        }
+        else if (mode == GUIMODE_PLAY)
+        {
+            mst = &testlv14c_m2_5d4;
+        }
+        else
+        {
+            mst = &testlv14c_mother_5d4;
+        }
+
+        mst->n++;
+
+        if (selector == 13)
+        {
+            mst->sel13++;
+
+            if (
+                testlv14c_first13_mode_5d4 ==
+                0xFFFFFFFF
+            )
+            {
+                testlv14c_first13_mode_5d4 =
+                    mode;
+
+                testlv14d_first13_gui_state_5d4 =
+                    gui_state;
+
+                testlv14c_first13_phase_5d4 =
+                    testlv14b_phase_5d4;
+
+                testlv14c_first13_value_5d4 =
+                    value;
+            }
+        }
+        else if (selector == 38)
+        {
+            mst->sel38++;
+        }
+    }
+
+
+
+    /*
+     * TESTLV14B:
+     * phase accounting only.
+     *
+     * This does not change selector/value/context.
+     */
+    volatile struct testlv14b_phase_stats_5d4 *pst = 0;
+
+    switch (testlv14b_phase_5d4)
+    {
+        case 1:
+            pst = &testlv14b_a_5d4;
+            break;
+
+        case 2:
+            pst = &testlv14b_b_5d4;
+            break;
+
+        case 3:
+            pst = &testlv14b_c_5d4;
+            break;
+
+        case 4:
+            pst = &testlv14b_d_5d4;
+            break;
+
+        case 5:
+            pst = &testlv14b_e_5d4;
+            break;
+
+        default:
+            break;
+    }
+
+    if (pst)
+    {
+        pst->n++;
+
+        pst->last_selector = selector;
+        pst->last_value = value;
+
+        if (selector == 13)
+            pst->sel13++;
+        else if (selector == 38)
+            pst->sel38++;
+        else
+            pst->other++;
+    }
+
+    if (
+        menu_shown &&
+        testlv6_lv_menu_no_host_5d4
+    )
+    {
+        st = &testlv14a_lv_5d4;
+    }
+    else if (
+        menu_shown &&
+        !lv_5d4 &&
+        CURRENT_GUI_MODE == GUIMODE_PLAY
+    )
+    {
+        st = &testlv14a_m1_5d4;
+    }
+
+    if (st)
+    {
+        st->n++;
+
+        st->last_selector = selector;
+        st->last_value = value;
+        st->last_context =
+            (uint32_t)(uintptr_t)context;
+
+        if (selector == 13)
+        {
+            int8_t delta =
+                (int8_t)(value & 0xFF);
+
+            st->sel13++;
+
+            if (delta < 0)
+                st->sel13_neg++;
+            else if (delta > 0)
+                st->sel13_pos++;
+        }
+        else if (selector == 14)
+        {
+            st->sel14++;
+        }
+        else if (selector == 38)
+        {
+            st->sel38++;
+        }
+        else
+        {
+            st->other++;
+        }
+    }
+
+    /*
+     * STRICT PASS-THROUGH.
+     */
+    testlv14a_switch_cb_5d4_t original =
+        testlv14a_original_5d4;
+
+    if (original)
+    {
+        return original(
+            selector,
+            value,
+            context
+        );
+    }
+
+    /*
+     * Fail-open fallback should never be reached while installed.
+     */
+    return 0;
+}
+
+
+/*
+ * Install only while one of the two diagnostic ML hosts is active.
+ *
+ * Never fight Canon ownership:
+ *
+ * if slot is not FE10E879, leave it alone.
+ * if Canon replaces our wrapper, record LOST and leave it alone.
+ */
+static void
+testlv14a_service_5d4(void)
+{
+    uintptr_t current =
+        TESTLV14A_SWITCH_SLOT_5D4;
+
+    uintptr_t wrapper =
+        (uintptr_t)testlv14a_switch_wrapper_5d4;
+
+    /*
+     * TESTLV14B:
+     *
+     * Arm the already-proven pass-through wrapper while Canon is
+     * still in native Electronic Level.
+     *
+     * Once phase 1 has started, keep ownership through the entire
+     * Q -> PLAY -> ML transaction.
+     */
+    if (
+        testlv14b_phase_5d4 == 0 &&
+        !menu_shown &&
+        !lv_5d4 &&
+        level_host_active_5d4()
+    )
+    {
+        testlv14b_phase_5d4 = 1;
+    }
+
+    int want =
+        (
+            testlv14b_phase_5d4 != 0
+        )
+        ||
+        (
+            menu_shown &&
+            testlv6_lv_menu_no_host_5d4
+        );
+
+    testlv14a_last_slot_5d4 = current;
+
+    if (want)
+    {
+        if (testlv14a_installed_5d4)
+        {
+            if (current != wrapper)
+            {
+                /*
+                 * Canon changed ownership.
+                 * Do NOT reinstall/fight it.
+                 */
+                testlv14a_installed_5d4 = 0;
+                testlv14a_original_5d4 = 0;
+                testlv14a_lost_5d4++;
+                testlv14a_unexpected_slot_5d4 =
+                    current;
+            }
+
+            return;
+        }
+
+        if (
+            current ==
+            TESTLV14A_CANON_SWITCH_CB_5D4
+        )
+        {
+            testlv14a_original_5d4 =
+                (testlv14a_switch_cb_5d4_t)
+                current;
+
+            TESTLV14A_SWITCH_SLOT_5D4 =
+                wrapper;
+
+            current =
+                TESTLV14A_SWITCH_SLOT_5D4;
+
+            testlv14a_last_slot_5d4 =
+                current;
+
+            if (current == wrapper)
+            {
+                testlv14a_installed_5d4 = 1;
+            }
+            else
+            {
+                testlv14a_original_5d4 = 0;
+                testlv14a_lost_5d4++;
+
+                testlv14a_unexpected_slot_5d4 =
+                    current;
+            }
+        }
+        else if (current == wrapper)
+        {
+            testlv14a_installed_5d4 = 1;
+        }
+        else
+        {
+            /*
+             * Unexpected Canon owner: observe only.
+             */
+            testlv14a_unexpected_slot_5d4 =
+                current;
+        }
+
+        return;
+    }
+
+    /*
+     * ML context ended: restore only if WE still own the slot.
+     */
+    if (testlv14a_installed_5d4)
+    {
+        if (
+            current == wrapper &&
+            testlv14a_original_5d4
+        )
+        {
+            TESTLV14A_SWITCH_SLOT_5D4 =
+                (uintptr_t)
+                testlv14a_original_5d4;
+
+            testlv14a_last_slot_5d4 =
+                TESTLV14A_SWITCH_SLOT_5D4;
+        }
+        else if (current != wrapper)
+        {
+            /*
+             * Canon already changed it.
+             * Do not overwrite Canon.
+             */
+            testlv14a_lost_5d4++;
+            testlv14a_unexpected_slot_5d4 =
+                current;
+        }
+
+        testlv14a_installed_5d4 = 0;
+        testlv14a_original_5d4 = 0;
+    }
+}
+
+
+static void
+testlv13c_probe_5d4(struct event *event)
+{
+    if (!event)
+        return;
+
+    if (!menu_shown)
+        return;
+
+    volatile struct testlv13c_fp_5d4 *st = 0;
+
+    if (testlv6_lv_menu_no_host_5d4)
+    {
+        st = &testlv13c_lv_5d4;
+    }
+    else if (
+        !lv_5d4 &&
+        CURRENT_GUI_MODE == GUIMODE_PLAY
+    )
+    {
+        st = &testlv13c_m1_5d4;
+    }
+    else
+    {
+        return;
+    }
+
+    uint32_t param =
+        (uint32_t) event->param;
+
+    uint32_t arg =
+        (uint32_t) event->arg;
+
+    /*
+     * MAIN dial candidates:
+     *
+     * M1 may already receive native logical LEFT/RIGHT.
+     *
+     * LV is known to receive:
+     *     param 0x61
+     *     arg   0x0B
+     */
+    if (
+        param != BGMT_WHEEL_LEFT &&
+        param != BGMT_WHEEL_RIGHT &&
+        !(
+            param == 0x61 &&
+            arg == 0x0B
+        )
+    )
+    {
+        return;
+    }
+
+    st->n++;
+
+    st->last_param = param;
+    st->last_arg = arg;
+    st->last_obj =
+        (uint32_t) event->obj;
+
+    if (param == BGMT_WHEEL_LEFT)
+    {
+        st->logical_left++;
+    }
+    else if (param == BGMT_WHEEL_RIGHT)
+    {
+        st->logical_right++;
+    }
+    else
+    {
+        st->raw61_main++;
+
+        /*
+         * Same payload-safety rule already HW-used by TESTLV7C.
+         *
+         * READ ONLY.
+         */
+        uint32_t objp =
+            (uint32_t) event->obj;
+
+        if (
+            event->obj != NULL &&
+            !(objp & 0xF0000000) &&
+            objp >= 0x4000
+        )
+        {
+            volatile uint32_t *q =
+                (volatile uint32_t *) event->obj;
+
+            st->w0 = q[0];
+            st->w1 = q[1];
+            st->w2 = q[2];
+
+            st->payload_valid = 1;
+        }
+        else
+        {
+            st->payload_valid = 0;
+        }
+    }
+}
+
+#endif
+
+
+
+int
+handle_ml_menu_keys(struct event * event)
+{
+#ifdef CONFIG_5D4
+    gd5d4_r27a_track(event);
+    /*
+     * TESTHS2A:
+     * release completes the physical half-shutter transaction.
+     */
+    if (
+        event &&
+        event->param == BGMT_UNPRESS_HALFSHUTTER
+    )
+    {
+        tesths2a_halfshutter_close_armed_5d4 = 0;
+    }
+
+    /*
+     * TESTLV13C:
+     * sample BEFORE keyrepeat and BEFORE TESTLV7C translation.
+     */
+    testlv13c_probe_5d4(event);
+#endif
+
     if (menu_shown || arrow_keys_shortcuts_active())
         handle_ml_menu_keyrepeat(event);
+
+#ifdef CONFIG_5D4
+    /*
+     * TESTLV7C — physical wheel decoder for TESTLV6 no-host LV menu.
+     *
+     * HW TESTLV7A/B:
+     *
+     *   param 0x61 / arg 0x0B = MAIN dial
+     *     counter = bits 8..15 of obj word 2
+     *
+     *   param 0x61 / arg 0x0A = REAR dial
+     *     counter = bits 0..7 of obj word 2
+     *
+     * Signed modular delta:
+     *   sense A = positive
+     *   sense B = negative
+     */
+    static unsigned int testlv7c_main_prev_5d4 = 0;
+    static unsigned int testlv7c_rear_prev_5d4 = 0;
+
+    static int testlv7c_main_valid_5d4 = 0;
+    static int testlv7c_rear_valid_5d4 = 0;
+
+    if (!testlv6_lv_menu_no_host_5d4)
+    {
+        testlv7c_main_valid_5d4 = 0;
+        testlv7c_rear_valid_5d4 = 0;
+    }
+#endif
 
     if (!menu_shown)
         return 1;
@@ -5184,6 +6861,140 @@ handle_ml_menu_keys(struct event * event)
     }
 
     // on some cameras, scroll events may arrive grouped; we can't handle it, so split into individual events
+#ifdef CONFIG_5D4
+    /*
+     * TESTLV7C — translate DIGIC 6 physical-wheel wrapper into
+     * ordinary logical ML wheel events.
+     *
+     * Restrict completely to TESTLV6 LiveView no-host menu.
+     */
+    /*
+     * TESTNS16C:
+     *
+     * TESTNS16B HW proved that hidden Q successfully removes
+     * MAIN/REAR ownership from Canon shooting, but ordinary
+     * logical wheel events do not reach ML in this host.
+     *
+     * TESTGM17C-A:
+     *
+     * Normal shooting now uses Canon PLAY and must receive the
+     * native logical ML wheel stream directly.
+     *
+     * Therefore the DIGIC 6 0x61 decoder is retained ONLY for
+     * the LiveView Q-host.
+     */
+    if (
+        lv_5d4 &&
+        testlv6_lv_menu_no_host_5d4 &&
+        CURRENT_GUI_MODE == 0x29 &&
+        event->param == 0x61 &&
+        (
+            event->arg == 0x0A ||
+            event->arg == 0x0B
+        )
+    )
+    {
+        unsigned int objp =
+            (unsigned int)event->obj;
+
+        /*
+         * Invalid payload: consume it anyway while ML owns input,
+         * so Canon cannot change shooting parameters underneath.
+         */
+        if (
+            event->obj == NULL ||
+            (objp & 0xF0000000) ||
+            objp < 0x4000
+        )
+        {
+            return 0;
+        }
+
+        volatile unsigned int *q =
+            (volatile unsigned int *)event->obj;
+
+        unsigned int w2 =
+            q[2];
+
+        unsigned int cnt = 0;
+        int delta = 0;
+
+        if (event->arg == 0x0B)
+        {
+            /*
+             * MAIN dial:
+             * positive -> logical RIGHT
+             * negative -> logical LEFT
+             */
+            cnt =
+                (w2 >> 8) & 0xFF;
+
+            if (!testlv7c_main_valid_5d4)
+            {
+                testlv7c_main_prev_5d4 = cnt;
+                testlv7c_main_valid_5d4 = 1;
+
+                /* first event establishes baseline only */
+                return 0;
+            }
+
+            delta =
+                (signed char)(
+                    (cnt - testlv7c_main_prev_5d4) & 0xFF
+                );
+
+            testlv7c_main_prev_5d4 = cnt;
+
+            if (delta == 0)
+                return 0;
+
+            event->param =
+                (delta > 0)
+                    ? BGMT_WHEEL_RIGHT
+                    : BGMT_WHEEL_LEFT;
+        }
+        else
+        {
+            /*
+             * REAR dial:
+             * positive -> logical DOWN
+             * negative -> logical UP
+             */
+            cnt =
+                w2 & 0xFF;
+
+            if (!testlv7c_rear_valid_5d4)
+            {
+                testlv7c_rear_prev_5d4 = cnt;
+                testlv7c_rear_valid_5d4 = 1;
+
+                return 0;
+            }
+
+            delta =
+                (signed char)(
+                    (cnt - testlv7c_rear_prev_5d4) & 0xFF
+                );
+
+            testlv7c_rear_prev_5d4 = cnt;
+
+            if (delta == 0)
+                return 0;
+
+            event->param =
+                (delta > 0)
+                    ? BGMT_WHEEL_DOWN
+                    : BGMT_WHEEL_UP;
+        }
+
+        /*
+         * Original arg 0x0A/0x0B identifies the physical dial;
+         * it is not a fast-click count.
+         */
+        event->arg = 1;
+    }
+#endif
+
     if (handle_scrollwheel_fast_clicks(event)==0)
         return 0;
 
@@ -5216,10 +7027,10 @@ handle_ml_menu_keys(struct event * event)
         if (event->param != BGMT_PRESS_HALFSHUTTER)
             return 0;
     }
-    
+
     // Find the selected menu or submenu (should be cached?)
     struct menu * menu = get_current_menu_or_submenu();
-    
+
     int button_code = event->param;
 #if defined(CONFIG_60D) || defined(CONFIG_600D) || defined(CONFIG_7D) // Q not working while recording, use INFO instead
     if (button_code == BGMT_INFO && RECORDING)
@@ -5227,7 +7038,7 @@ handle_ml_menu_keys(struct event * event)
 #endif
 
     int menu_needs_full_redraw = 0; // if true, do not allow quick redraws
-    
+
     switch( button_code )
     {
     case BGMT_MENU:
@@ -5248,12 +7059,15 @@ handle_ml_menu_keys(struct event * event)
             my_menu_dirty = 1;
             #else
             // close ML menu
+#ifdef CONFIG_5D4
+            gd5d4_r27e_note(6U);
+#endif
             give_semaphore(gui_sem);
             #endif
         }
         break;
     }
-    
+
     #ifdef BGMT_PRESS_UP_LEFT
     case BGMT_PRESS_UP_LEFT:
     case BGMT_PRESS_UP_RIGHT:
@@ -5265,9 +7079,35 @@ handle_ml_menu_keys(struct event * event)
     case BGMT_PRESS_HALFSHUTTER: // If they press the shutter halfway
         //~ menu_close();
         redraw_flood_stop = 1;
+#ifdef CONFIG_5D4
+        /*
+         * TESTHS2A:
+         *
+         * Request exactly one ML close for one physical
+         * half-shutter transaction.
+         *
+         * menu_redraw_task retains its physical-state fallback,
+         * but shares this same single-flight flag.
+         */
+        if (!tesths2a_halfshutter_close_armed_5d4)
+        {
+            gd5d4_r27e_note(2U);
+            gd5d4_r26y_capture(2U, event);
+            tesths2a_halfshutter_close_armed_5d4 = 1;
+            tesths5a_halfshutter_teardown_5d4 = 1;
+            give_semaphore(gui_sem);
+        }
+
+        /*
+         * Preserve TEST198 for this A/B:
+         * do not pass the PRESS event to Canon yet.
+         */
+        return 0;
+#else
         give_semaphore(gui_sem);
         return 1;
-    
+#endif
+
     #if !defined(CONFIG_500D) && !defined(CONFIG_5DC) // LV is Q
     case BGMT_LV:
         if (!lv)
@@ -5332,7 +7172,7 @@ handle_ml_menu_keys(struct event * event)
             menu_help_next_page();
             break;
         }
-        
+
         if (edit_mode && !menu_lv_transparent_mode)
         {
             menu_entry_select(menu, 0);
@@ -5412,14 +7252,14 @@ handle_ml_menu_keys(struct event * event)
     case BGMT_UNPRESS_SET:
         return 0; // block Canon menu redraws
 
-#if defined(CONFIG_7D)
+#if defined(CONFIG_7D) || defined(CONFIG_5D4)
     case BGMT_JOY_CENTER:
 #endif
     case BGMT_PRESS_SET:
         if (menu_help_active) // pel, don't touch this!
-        { 
+        {
             menu_help_active = 0;
-            break; 
+            break;
         }
         else if (customize_mode && !is_customize_selected(menu))
         {
@@ -5447,15 +7287,15 @@ handle_ml_menu_keys(struct event * event)
         //~ menu_hidden_should_display_help = 0;
         break;
 
-#if 0
-    case BGMT_PLAY:
-        if (menu_help_active) { menu_help_active = 0; /* menu_damage = 1; */ break; }
-        menu_entry_select( menu, 1 ); // decrement
-        menu_needs_full_redraw = 1;
-        //~ menu_damage = 1;
-        //~ menu_hidden_should_display_help = 0;
-        break;
-#endif
+
+
+
+
+
+
+
+
+
 #ifdef CONFIG_TOUCHSCREEN
     case BGMT_TOUCH_1_FINGER:
     case BGMT_TOUCH_2_FINGER:
@@ -5492,14 +7332,14 @@ handle_ml_menu_keys(struct event * event)
 
     // If we end up here, something has been changed.
     // Reset the timeout
-    
+
     // if submenu mode was changed, force a full redraw
     static int prev_menu_mode = 0;
     int menu_mode = submenu_level | edit_mode*2 | menu_lv_transparent_mode*4 | customize_mode*8 | junkie_mode*16;
     if (menu_mode != prev_menu_mode)
         menu_needs_full_redraw = 1;
     prev_menu_mode = menu_mode;
-    
+
     if (menu_needs_full_redraw)
         menu_redraw_full();
     else
@@ -5511,7 +7351,7 @@ handle_ml_menu_keys(struct event * event)
 
 
 
-void 
+void
 menu_init( void )
 {
     menus = NULL;
@@ -5544,34 +7384,40 @@ menu_init( void )
     m->no_name_lookup = 1;
 }
 
-/*
-CONFIG_INT("guimode.ml.menu", guimode_ml_menu, 2);
 
-static void
-guimode_ml_menu_print(
-    void *          priv,
-    int         x,
-    int         y,
-    int         selected
-)
-{
-    bmp_printf(
-        selected ? MENU_FONT_SEL : MENU_FONT,
-        x, y,
-        "GUIMode for ML menu: %d",
-        guimode_ml_menu
-    );
-}
 
-static void guimode_ml_menu_inc(void* priv) { guimode_ml_menu++; }
-static void guimode_ml_menu_dec(void* priv) { guimode_ml_menu--; }
-*/
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 void
 gui_stop_menu( )
 {
     if (gui_menu_shown())
+    {
+#ifdef CONFIG_5D4
+        if (!gd5d4_r27e_first)
+            gd5d4_r27e_note(7U);
+#endif
         give_semaphore(gui_sem);
+    }
 }
 
 void
@@ -5602,11 +7448,702 @@ open_canon_menu()
     //~ }
 }
 
+
+#ifdef CONFIG_5D4
+
+/*
+ * 5D4 electronic-level -> ML menu transition.
+ *
+ * Prearm the dedicated XIMR layer1 while Canon's electronic level is
+ * stable and keep it transparent. On DELETE, copy the current Canon
+ * level frame into this already-active layer and make it opaque.
+ *
+ * Canon's Q/backing-GUI transition then runs behind the frozen frame.
+ * ML opens only after the Canon GUI mode has committed, and the
+ * curtain remains visible until the final ML redraw is published.
+ *
+ * Do not initialize or reconfigure this XIMR backend after the
+ * synthetic Q transition has started; that ordering was unsafe on
+ * physical 5D Mark IV hardware.
+ */
+extern int test149_5d4_gdraw_begin_rgba(
+    uint32_t **buffer,
+    uint32_t *pitch,
+    uint32_t *ox,
+    uint32_t *oy
+);
+extern int test149_5d4_gdraw_present_rgba(void);
+extern int test161_5d4_gdraw_blank_keepalive(void);
+extern void test147_5d4_gdraw_disable(void);
+extern volatile int test147_5d4_gdraw_active;
+
+/*
+ * GD-D6-ZEBRA31Y-G6J1-ACTIVE-FULLFRAME-SNAPSHOT
+ */
+extern volatile int
+    gd5d4_g6j1_snapshot_active;
+
+extern int
+gd5d4_g6j1_present_snapshot(void);
+
+extern void
+gd5d4_g6j1_retire_snapshot(void);
+
+
+/*
+ * GD-D6-ZEBRA31Y-G6J2A-EARLY-YUV-FREEZE
+ */
+extern int
+gd5d4_g6j2_yuv_freeze_begin(void);
+
+extern void
+gd5d4_g6j2_yuv_freeze_end(void);
+
+static volatile int
+level_curtain_active_5d4 = 0;
+
+
+static volatile int level_curtain_opaque_5d4 = 0;
+
+
+static volatile int level_ml_entry_armed_5d4 = 0;
+
+
+static volatile int level_curtain_auto_prearmed_5d4 = 0;
+
+
+static int
+level_curtain_prearm_5d4()
+{
+    if (level_curtain_active_5d4)
+        return 0;
+
+    uint32_t *dst = 0;
+    uint32_t pitch = 0;
+    uint32_t ox = 0;
+    uint32_t oy = 0;
+
+    /*
+     * begin_rgba() sets up the dedicated backend if needed
+     * and clears visible 720x480 layer contents to zero.
+     *
+     * Zero = transparent.
+     */
+    int rc = test149_5d4_gdraw_begin_rgba(
+        &dst,
+        &pitch,
+        &ox,
+        &oy
+    );
+
+    if (rc != 0 || !dst)
+        return rc ? rc : -100;
+
+    /*
+     * Draw nothing: begin_rgba() already produced the desired
+     * fully transparent frame.
+     */
+    rc = test149_5d4_gdraw_present_rgba();
+
+    if (rc != 0)
+    {
+        test147_5d4_gdraw_disable();
+        return rc;
+    }
+
+    level_curtain_active_5d4 = 1;
+
+    return 0;
+}
+
+
+static int
+level_curtain_present_black_5d4()
+{
+
+    if (!level_curtain_active_5d4)
+        return -200;
+
+    uint32_t *dst = 0;
+    uint32_t pitch = 0;
+    uint32_t ox = 0;
+    uint32_t oy = 0;
+
+    int rc = test149_5d4_gdraw_begin_rgba(
+        &dst,
+        &pitch,
+        &ox,
+        &oy
+    );
+
+    if (rc != 0 || !dst)
+        return rc ? rc : -201;
+
+    /*
+     * begin_rgba() cleared the visible region to transparent.
+     * Replace it with the same RGBA black representation used
+     * by ML's indexed -> RGBA path.
+     *
+     * Do NOT memset to zero: zero is transparent.
+     */
+    const uint32_t black =
+        indexed2rgb(COLOR_BLACK);
+
+    for (uint32_t y = 0; y < 480; y++)
+    {
+        uint32_t *out =
+            dst + (y + oy) * pitch + ox;
+
+        for (uint32_t x = 0; x < 720; x++)
+            out[x] = black;
+    }
+
+    rc = test149_5d4_gdraw_present_rgba();
+
+    if (rc == 0)
+        level_curtain_opaque_5d4 = 1;
+
+    return rc;
+}
+
+
+static int
+level_curtain_present_snapshot_5d4()
+{
+    if (!level_curtain_active_5d4)
+        return -300;
+
+    /*
+     * Reacquire Canon/WINSYS layer0 while the electronic level
+     * is still the active visible Canon GUI.
+     */
+    uint8_t *canon_buf =
+        rgb_vram_preinit();
+
+    struct MARV *canon =
+        rgb_vram_info;
+
+    /*
+     * If Canon's surface is unavailable, retain the already
+     * hardware-proven BLACK curtain rather than risk an exposed
+     * GUI transition.
+     */
+    if (
+        !canon_buf ||
+        !canon ||
+        !canon->bitmap_data ||
+        canon->width == 0 ||
+        canon->height == 0
+    )
+    {
+        return level_curtain_present_black_5d4();
+    }
+
+    uint32_t src_w = canon->width;
+    uint32_t src_h = canon->height;
+
+    /*
+     * Same geometry rule used by the dedicated layer1 backend.
+     *
+     * Normal 5D4 Canon RGBA surface is 960x540, with the
+     * visible ML/Canon 720x480 rectangle at +120,+30.
+     */
+    uint32_t src_ox =
+        (src_w >= 960) ? 120 : 0;
+
+    uint32_t src_oy =
+        (src_h >= 540) ? 30 : 0;
+
+    if (
+        src_w < src_ox + 720 ||
+        src_h < src_oy + 480
+    )
+    {
+        return level_curtain_present_black_5d4();
+    }
+
+    const uint32_t *src =
+        (const uint32_t *)canon->bitmap_data;
+
+    /*
+     * Layer1 was already set up by N-D.
+     *
+     * begin_rgba() therefore obtains only the inactive
+     * layer1 backbuffer; it must NOT create a new backend here.
+     */
+    uint32_t *dst = 0;
+    uint32_t pitch = 0;
+    uint32_t ox = 0;
+    uint32_t oy = 0;
+
+    int rc =
+        test149_5d4_gdraw_begin_rgba(
+            &dst,
+            &pitch,
+            &ox,
+            &oy
+        );
+
+    if (rc != 0 || !dst)
+        return rc ? rc : -301;
+
+    /*
+     * Copy the currently visible Canon level.
+     *
+     * ARGB alpha is the high byte on this RGBA path.
+     *
+     * The curtain must be fully opaque, otherwise Canon's
+     * Q/PLAY frame could become visible through transparent
+     * portions of the copied level layer.
+     *
+     * Fully-transparent source pixels become opaque black.
+     * Other pixels retain their RGB but receive full opacity.
+     */
+    for (uint32_t y = 0; y < 480; y++)
+    {
+        const uint32_t *in =
+            src +
+            (src_oy + y) * src_w +
+            src_ox;
+
+        uint32_t *out =
+            dst +
+            (oy + y) * pitch +
+            ox;
+
+        for (uint32_t x = 0; x < 720; x++)
+        {
+            uint32_t px = in[x];
+
+            if ((px & 0xFF000000u) == 0)
+                out[x] = 0xFF000000u;
+            else
+                out[x] = px | 0xFF000000u;
+        }
+    }
+
+    rc =
+        test149_5d4_gdraw_present_rgba();
+
+    if (rc == 0)
+        level_curtain_opaque_5d4 = 1;
+
+    return rc;
+}
+
+
+
+/*
+ * TESTLV2 — LiveView GUI-only frozen curtain.
+ *
+ * Preserve Canon source alpha exactly. Canon OSD pixels remain
+ * visible/static while transparent pixels continue to expose the
+ * moving LiveView image underneath.
+ */
+static int
+testlv2_present_gui_snapshot_5d4()
+{
+    if (!level_curtain_active_5d4)
+        return -400;
+
+    uint8_t *canon_buf =
+        rgb_vram_preinit();
+
+    struct MARV *canon =
+        rgb_vram_info;
+
+    if (
+        !canon_buf ||
+        !canon ||
+        !canon->bitmap_data ||
+        canon->width == 0 ||
+        canon->height == 0
+    )
+        return -401;
+
+    uint32_t src_w = canon->width;
+    uint32_t src_h = canon->height;
+
+    uint32_t src_ox =
+        (src_w >= 960) ? 120 : 0;
+
+    uint32_t src_oy =
+        (src_h >= 540) ? 30 : 0;
+
+    if (
+        src_w < src_ox + 720 ||
+        src_h < src_oy + 480
+    )
+        return -402;
+
+    const uint32_t *src =
+        (const uint32_t *)canon->bitmap_data;
+
+    uint32_t *dst = 0;
+    uint32_t pitch = 0;
+    uint32_t ox = 0;
+    uint32_t oy = 0;
+
+    int rc =
+        test149_5d4_gdraw_begin_rgba(
+            &dst,
+            &pitch,
+            &ox,
+            &oy
+        );
+
+    if (rc != 0 || !dst)
+        return rc ? rc : -403;
+
+    for (uint32_t y = 0; y < 480; y++)
+    {
+        const uint32_t *in =
+            src +
+            (src_oy + y) * src_w +
+            src_ox;
+
+        uint32_t *out =
+            dst +
+            (oy + y) * pitch +
+            ox;
+
+        for (uint32_t x = 0; x < 720; x++)
+        {
+            /*
+             * Critical difference from Electronic-Level M1:
+             * alpha is NOT forced opaque.
+             */
+            out[x] = in[x];
+        }
+    }
+
+    return test149_5d4_gdraw_present_rgba();
+}
+
+
+/*
+ * TESTLV6:
+ *
+ * Convert the completed 720x480 indexed ML menu directly into
+ * the already-active dedicated XIMR layer1.
+ *
+ * This deliberately bypasses Canon layer0.
+ */
+static int
+testlv6_publish_menu_layer1_5d4(void)
+{
+
+    /*
+     * G6J1:
+     * logical ML menu is now active and TESTLV6 owns the normal
+     * publication path.
+     *
+     * Retire the opaque transition snapshot immediately before
+     * the existing publisher does its normal work.
+     */
+    if (
+        gd5d4_g6j1_snapshot_active &&
+        menu_shown &&
+        testlv6_lv_menu_no_host_5d4 &&
+        level_curtain_active_5d4
+    )
+    {
+        gd5d4_g6j1_retire_snapshot();
+    }
+
+    if (!testlv6_lv_menu_no_host_5d4)
+        return -600;
+
+    if (!level_curtain_active_5d4)
+        return -601;
+
+    uint8_t *src =
+        bmp_vram();
+
+    if (!src)
+        return -602;
+
+    /*
+     * Snapshot entry state before beginning the potentially long
+     * 720x480 conversion.
+     *
+     * entry_pending cannot normally retire until menu_active is
+     * published, but use a local value so lock policy remains
+     * internally consistent for this invocation.
+     */
+    const int g6b_entry =
+        gd5d4_z31y_entry_scope_now();
+
+    uint32_t *dst = 0;
+    uint32_t pitch = 0;
+    uint32_t ox = 0;
+    uint32_t oy = 0;
+
+    /*
+     * test149 begin_rgba() returns the dedicated layer1 surface
+     * which is NOT currently visible.
+     *
+     * During G6B entry this is intentionally outside BMP_LOCK:
+     * READY Zebra modifies only the already-visible surface and
+     * never toggles A/B in the transition bridge.
+     */
+    int rc =
+        test149_5d4_gdraw_begin_rgba(
+            &dst,
+            &pitch,
+            &ox,
+            &oy
+        );
+
+    if (rc != 0 || !dst)
+        return rc ? rc : -603;
+
+    if (g6b_entry)
+        gd5d4_ghost03_mark_menu_begin_5d4(dst);
+
+    memset(
+        gd5d4_z31y_menu_cell_mask,
+        0,
+        sizeof(gd5d4_z31y_menu_cell_mask)
+    );
+
+    for (uint32_t y = 0; y < 480; y++)
+    {
+        uint8_t *in =
+            src + BM(0, y);
+
+        uint32_t *out =
+            dst +
+            (oy + y) * pitch +
+            ox;
+
+        for (uint32_t x = 0; x < 720; x++)
+        {
+            const uint32_t rgba =
+                indexed2rgb(in[x]);
+
+            out[x] = rgba;
+
+            if ((rgba >> 24) != 0)
+            {
+                const uint32_t cell =
+                    (y >> 1) * 180U +
+                    (x >> 2);
+
+                gd5d4_z31y_menu_cell_mask[
+                    cell >> 5
+                ] |=
+                    1U <<
+                    (cell & 31);
+            }
+        }
+
+        /*
+         * G6B cooperative scheduling points.
+         *
+         * menu_redraw_task is priority 0x1a while 5d4_gdraw is 0x1f.
+         * Without an explicit sleep/yield, moving work outside the
+         * mutex can merely turn mutex starvation into priority
+         * starvation.
+         *
+         * Only two points are used in the 480-row conversion.
+         * They exist exclusively during the first Zebra entry build.
+         */
+        if (
+            g6b_entry &&
+            (
+                y == 159U ||
+                y == 319U
+            )
+        )
+        {
+            msleep(1);
+        }
+    }
+
+    if (g6b_entry)
+    {
+        /*
+         * Only the real XIMR A/B handoff and corresponding logical
+         * menu ownership publication are serialized with Zebra.
+         *
+         * G3 markers now describe the final present-lock interval.
+         */
+        gd5d4_g3_menu_lock_wait_start();
+
+        BMP_LOCK(
+            gd5d4_g3_menu_lock_acquired();
+
+            gd5d4_ghost03_mark_menu_pre_5d4();
+
+            rc =
+                test149_5d4_gdraw_present_rgba();
+
+            gd5d4_ghost03_mark_menu_post_5d4(rc);
+
+            if (rc == 0)
+            {
+                uint32_t next =
+                    gd5d4_z31y_menu_generation + 1;
+
+                if (next == 0)
+                    next = 1;
+
+                gd5d4_z31y_menu_generation =
+                    next;
+
+                gd5d4_z31y_menu_active = 1;
+
+                gd5d4_g1_mark_menu_active();
+
+                /*
+                 * GHOST09A:
+                 * successful XIMR present is the authoritative
+                 * completion point of LV -> ML ENTRY.
+                 */
+                gd5d4_z31y_menu_entry_committed();
+            }
+            else
+            {
+                gd5d4_z31y_menu_active = 0;
+            }
+
+            gd5d4_g3_menu_publish_return(rc);
+        )
+
+        gd5d4_g3_menu_lock_released();
+
+        return rc;
+    }
+
+    /*
+     * Historical/non-entry path.
+     * Caller still owns the old complete BMP_LOCK.
+     */
+    rc =
+        test149_5d4_gdraw_present_rgba();
+
+    if (rc == 0)
+    {
+        uint32_t next =
+            gd5d4_z31y_menu_generation + 1;
+
+        if (next == 0)
+            next = 1;
+
+        gd5d4_z31y_menu_generation =
+            next;
+
+        gd5d4_z31y_menu_active = 1;
+
+        /*
+         * G1: first successful ML menu publication.
+         */
+        gd5d4_g1_mark_menu_active();
+
+        /*
+         * GHOST09A defensive commit.
+         */
+        gd5d4_z31y_menu_entry_committed();
+    }
+    else
+    {
+        gd5d4_z31y_menu_active = 0;
+    }
+
+    return rc;
+}
+static volatile int
+testlv2_lv_curtain_visible_5d4 = 0;
+
+
+/*
+ * TESTLV4 — deferred LiveView curtain cleanup.
+ *
+ * Critical rule:
+ *
+ * delayed_call callback only requests cleanup.
+ * It must never touch XIMR.
+ *
+ * menu_task performs the actual blank + disable operation.
+ */
+extern int
+testlv5_5d4_canon_gui_layer_enable(int enable);
+
+
+static volatile int
+testlv4_lv_cleanup_pending_5d4 = 0;
+
+
+/*
+ * TESTLV5:
+ * 1 while Canon XIMR layer0 is hidden behind the frozen
+ * GUI snapshot carried by ML layer1.
+ */
+static volatile int
+testlv5_canon_layer0_disabled_5d4 = 0;
+
+
+static void
+testlv4_lv_cleanup_request_cbr()
+{
+    if (
+        !testlv2_lv_curtain_visible_5d4 ||
+        menu_shown || gd5d4_layer1_menu_entry_pending
+    )
+        return;
+
+    testlv4_lv_cleanup_pending_5d4 = 1;
+}
+
+
+static void
+level_curtain_disable_5d4()
+{
+
+    /*
+     * G6J2A fail-safe.
+     */
+    gd5d4_g6j2_yuv_freeze_end();
+
+
+    /*
+     * G6J1 fail-safe:
+     * never retain snapshot software ownership across curtain
+     * teardown or an aborted transition.
+     */
+    gd5d4_g6j1_snapshot_active = 0;
+
+    if (!level_curtain_active_5d4)
+        return;
+
+    /*
+     * Graceful transparent-frame -> backend-disable sequence.
+     */
+    test161_5d4_gdraw_blank_keepalive();
+    test147_5d4_gdraw_disable();
+
+    level_curtain_active_5d4 = 0;
+    level_curtain_opaque_5d4 = 0;
+    level_curtain_auto_prearmed_5d4 = 0;
+}
+#endif
+
 // pump a few redraws quickly, to mask Canon's back menu
 void menu_redraw_flood()
 {
+#ifdef CONFIG_5D4
+    /*
+     * 5D4: start the redraw flood immediately outside LiveView
+     * to minimize exposure of the underlying Canon GUI.
+     * Keep the external-monitor LiveView delay unchanged.
+     */
+    if (lv_5d4 && EXT_MONITOR_CONNECTED)
+        msleep(300);
+#else
     if (!lv) msleep(100);
     else if (EXT_MONITOR_CONNECTED) msleep(300);
+#endif
     for (int i = 0; i < 5; i++)
     {
         if (redraw_flood_stop) break;
@@ -5620,14 +8157,934 @@ void menu_redraw_flood()
     refresh_yuv_from_rgb();
 #endif
     msleep(50);
+
+#ifdef CONFIG_5D4
+
+    /*
+     * Keep the frozen level curtain until ML has completed the redraw
+     * flood and final RGBA publication. Removing it earlier exposes a
+     * late Canon backing-GUI frame.
+     */
+    if (level_ml_entry_armed_5d4)
+    {
+        if (menu_shown)
+        {
+            menu_redraw_full();
+
+#ifdef FEATURE_VRAM_RGBA
+            refresh_yuv_from_rgb();
+#endif
+        }
+
+        /*
+         * HW-proven N-A graceful transparent -> disable sequence.
+         */
+        level_curtain_disable_5d4();
+        level_ml_entry_armed_5d4 = 0;
+    }
+#endif
+
     redraw_flood_stop = 1;
 }
 
 static void start_redraw_flood()
 {
-    redraw_flood_stop = 0; 
+    redraw_flood_stop = 0;
     task_create("menu_redraw_flood", 0x1c, 0, menu_redraw_flood, 0);
 }
+
+#ifdef CONFIG_5D4
+/*
+ * Remember whether ML menu was opened from LiveView.
+ * Do not rely on the live value of 'lv' after changing
+ * Canon GUI mode.
+ */
+static int ml_menu_opened_from_lv_5d4 = 0;
+static int ml_menu_no_host_5d4 = 0;
+
+
+static int ml_menu_opened_from_level_5d4 = 0;
+
+static int level_host_active_5d4()
+{
+    return MEM(0x11E40) != 0;
+}
+#endif
+
+
+#ifdef CONFIG_5D4
+
+static void
+testlv13a_sample_one_5d4(
+    volatile struct testlv13a_state_stats_5d4 *st
+)
+{
+    uint32_t slot =
+        TESTLV13A_SWITCH_SLOT_5D4;
+
+    uint32_t count =
+        TESTLV13A_BUFFER_COUNT_5D4;
+
+    if (st->samples == 0)
+    {
+        st->first_slot = slot;
+        st->first_count = count;
+        st->max_valid_count =
+            (count <= 30) ? count : 0;
+    }
+    else if (slot != st->last_slot)
+    {
+        st->slot_changes++;
+    }
+
+    st->last_slot = slot;
+    st->last_count = count;
+
+    if (
+        count <= 30 &&
+        count > st->max_valid_count
+    )
+    {
+        st->max_valid_count = count;
+    }
+
+    if (slot == TESTLV13A_DIRECT_CB_5D4)
+    {
+        st->direct_samples++;
+    }
+    else if (slot == TESTLV13A_BUFFERED_CB_5D4)
+    {
+        st->buffered_samples++;
+    }
+    else
+    {
+        st->other_samples++;
+    }
+
+    st->last_mainctrl_gui =
+        TESTLV13A_MAINCTRL_GUI_5D4;
+
+    st->last_gui_mode =
+        (uint32_t) CURRENT_GUI_MODE;
+
+    st->samples++;
+}
+
+
+static void
+testlv13a_sample_5d4(void)
+{
+    /*
+     * Never sample the ML menu state itself.
+     *
+     * We want Canon-native states only:
+     *   SHOOT
+     *   Electronic Level / BOLLA
+     *   LiveView
+     */
+    if (menu_shown)
+        return;
+
+    if (
+        !lv_5d4 &&
+        level_host_active_5d4()
+    )
+    {
+        testlv13a_sample_one_5d4(
+            &testlv13a_level_5d4
+        );
+
+        return;
+    }
+
+    if (lv_5d4)
+    {
+        testlv13a_sample_one_5d4(
+            &testlv13a_lv_5d4
+        );
+
+        return;
+    }
+
+    /*
+     * Stable ordinary shooting only.
+     * Do not classify Q/menu/other transient GUI modes as SHOOT.
+     */
+    if (
+        DISPLAY_IS_ON &&
+        CURRENT_GUI_MODE == 0
+    )
+    {
+        testlv13a_sample_one_5d4(
+            &testlv13a_shoot_5d4
+        );
+    }
+}
+
+#endif
+
+
+#ifdef CONFIG_5D4
+
+
+/*
+ * TESTLV13B diagnostic.
+ *
+ * Reads only:
+ *   0x47A8 MainCtrl GUI state
+ *   0x47F4 switch callback
+ *   0x480C buffered-switch count
+ */
+static void
+testlv13b_reset_5d4(void)
+{
+    testlv13b_a_5d4.valid = 0;
+    testlv13b_b_5d4.valid = 0;
+    testlv13b_c_5d4.valid = 0;
+    testlv13b_d_5d4.valid = 0;
+    testlv13b_e_5d4.valid = 0;
+}
+
+
+static void
+testlv13b_capture_5d4(
+    volatile struct testlv13b_snapshot_5d4 *st
+)
+{
+    st->slot =
+        TESTLV13A_SWITCH_SLOT_5D4;
+
+    st->count =
+        TESTLV13A_BUFFER_COUNT_5D4;
+
+    st->mainctrl_gui =
+        TESTLV13A_MAINCTRL_GUI_5D4;
+
+    st->gui_mode =
+        (uint32_t) CURRENT_GUI_MODE;
+
+    st->level_host =
+        level_host_active_5d4() ? 1 : 0;
+
+    st->lv =
+        lv_5d4 ? 1 : 0;
+
+    st->valid = 1;
+}
+
+
+static volatile int level_ml_entry_stage_5d4 = 0;
+static volatile unsigned int level_ml_entry_poll_count_5d4 = 0;
+static int ml_menu_level_host_prepared_5d4 = 0;
+
+
+static void level_ml_entry_failsafe_cbr()
+{
+    if (!level_ml_entry_armed_5d4)
+        return;
+
+    /*
+     * Normal N-B completes far before this callback.
+     * If anything went wrong, stop the transaction and reveal
+     * Canon rather than leaving the LCD permanently black.
+     */
+    level_ml_entry_stage_5d4 = 0;
+    level_ml_entry_poll_count_5d4 = 0;
+    ml_menu_level_host_prepared_5d4 = 0;
+
+    if (level_curtain_active_5d4)
+        level_curtain_disable_5d4();
+
+    level_ml_entry_armed_5d4 = 0;
+}
+
+/*
+ * Establish Canon's backing GUI while ML is still closed.
+ *
+ * Stage 1 waits for synthetic Q to commit mode 0x29.
+ * Stage 2 requests GUIMODE_PLAY and waits for that mode to commit.
+ * Only then is gui_sem released to open the ML menu.
+ */
+static void level_ml_entry_cbr()
+{
+    if (!level_ml_entry_stage_5d4)
+        return;
+
+    /*
+     * Absolutely no Canon host transition after ML opens.
+     */
+    if (menu_shown || lv_5d4)
+    {
+        level_ml_entry_stage_5d4 = 0;
+        level_ml_entry_poll_count_5d4 = 0;
+        ml_menu_level_host_prepared_5d4 = 0;
+        return;
+    }
+
+    /*
+     * Stage 1:
+     * wait until fake Q has really committed Quick Control.
+     */
+    if (level_ml_entry_stage_5d4 == 1)
+    {
+        if (CURRENT_GUI_MODE == 0x29)
+        {
+            /*
+             * TESTLV13B B:
+             * Quick Control committed.
+             */
+            testlv13b_capture_5d4(
+                &testlv13b_b_5d4
+            );
+
+            /*
+             * TESTLV14B phase C:
+             * CURRENT_GUI_MODE == 0x29.
+             *
+             * PLAY will now be requested while this phase remains
+             * active, until Canon commits GUIMODE_PLAY.
+             */
+            testlv14b_phase_5d4 = 3;
+
+            level_ml_entry_stage_5d4 = 2;
+            level_ml_entry_poll_count_5d4 = 0;
+
+
+            SetGUIRequestMode(GUIMODE_PLAY);
+
+            /*
+             * TESTLV13B C:
+             * immediately after PLAY request.
+             */
+            testlv13b_capture_5d4(
+                &testlv13b_c_5d4
+            );
+
+            delayed_call(
+                10,
+                level_ml_entry_cbr,
+                0
+            );
+
+            return;
+        }
+
+        level_ml_entry_poll_count_5d4++;
+
+        if (level_ml_entry_poll_count_5d4 < 50)
+        {
+            delayed_call(
+                10,
+                level_ml_entry_cbr,
+                0
+            );
+            return;
+        }
+
+        level_ml_entry_stage_5d4 = 0;
+        level_ml_entry_poll_count_5d4 = 0;
+        return;
+    }
+
+    /*
+     * Stage 2:
+     * PLAY has already been requested, still with ML closed.
+     *
+     * AUDIT100 showed CURRENT commit alone is not a proof that
+     * every late PLAY redraw has completed, therefore CURRENT==2
+     * is followed by a short explicit settle stage.
+     */
+    if (level_ml_entry_stage_5d4 == 2)
+    {
+        if (CURRENT_GUI_MODE == GUIMODE_PLAY)
+        {
+            /*
+             * TESTLV13B D:
+             * PLAY committed.
+             */
+            testlv13b_capture_5d4(
+                &testlv13b_d_5d4
+            );
+
+            /*
+             * TESTLV14B phase D:
+             * PLAY committed, ML still closed.
+             */
+            testlv14b_phase_5d4 = 4;
+
+
+            level_ml_entry_stage_5d4 = 0;
+            level_ml_entry_poll_count_5d4 = 0;
+
+            ml_menu_level_host_prepared_5d4 = 1;
+
+            give_semaphore(gui_sem);
+            return;
+        }
+
+        level_ml_entry_poll_count_5d4++;
+
+        if (level_ml_entry_poll_count_5d4 < 50)
+        {
+            delayed_call(
+                10,
+                level_ml_entry_cbr,
+                0
+            );
+            return;
+        }
+
+        level_ml_entry_stage_5d4 = 0;
+        level_ml_entry_poll_count_5d4 = 0;
+        return;
+    }
+
+    level_ml_entry_stage_5d4 = 0;
+    level_ml_entry_poll_count_5d4 = 0;
+}
+#endif
+
+
+/*
+ * TESTLV15B — LiveView Q-host preparation.
+ *
+ * HW-certified native Canon behavior:
+ *
+ *   LiveView + Q:
+ *     - LiveView video continues
+ *     - MAIN no longer changes Tv
+ *     - MAIN becomes GUI navigation
+ *
+ * TESTLV14D additionally proved selector13 may already occur at:
+ *
+ *   CURRENT_GUI_MODE = 0x29
+ *   PROP_GUI_STATE   = 9
+ *
+ * Architecture under test:
+ *
+ *   LiveView YUV stays active
+ *   Canon Quick Control stays logically active
+ *   Canon GUI layer0 stays hidden
+ *   ML renders on dedicated layer1
+ *
+ * Critical TESTLV4 rule:
+ *
+ *   delayed callback performs no XIMR operations.
+ */
+static volatile int
+    testlv15b_lv_q_host_pending_5d4 = 0;
+
+static volatile unsigned int
+    testlv15b_lv_q_host_poll_count_5d4 = 0;
+
+
+/*
+ * GD-D6-ZEBRA31Y-G6J2W-READONLY-COMMIT-GATE
+ *
+ * Canon EOS 5D Mark IV FW 1.3.3 GraphicSystemFinish state.
+ *
+ * Established by G6J2S/T/U:
+ *
+ *   base  = 0x0000FDE4
+ *   +0x08 = GraphicSystemFinish generation
+ *   +0x28 = GraphicSystemFinish transaction busy
+ *
+ * READ ONLY.
+ * Never write either Canon field.
+ */
+#define GD5D4_G6J2W_GS_GEN_ADDR   0x0000FDECU
+#define GD5D4_G6J2W_GS_BUSY_ADDR  0x0000FE0CU
+
+static volatile unsigned int
+    testlv15b_lv_gs_gen_before_5d4 = 0;
+
+static volatile int
+    testlv15b_lv_gs_token_armed_5d4 = 0;
+
+
+static unsigned int
+testlv15b_lv_gs_read_5d4(unsigned int addr)
+{
+    return *(volatile unsigned int *)addr;
+}
+
+
+
+static void
+testlv15b_lv_q_host_poll_cbr()
+{
+    if (!testlv15b_lv_q_host_pending_5d4)
+        return;
+
+    /*
+     * Q must commit while ML is still closed and LV alive.
+     */
+    if (menu_shown || !lv_5d4)
+    {
+        testlv15b_lv_q_host_pending_5d4 = 0;
+        testlv15b_lv_q_host_poll_count_5d4 = 0;
+        testlv15b_lv_gs_token_armed_5d4 = 0;
+
+        /*
+         * Request cleanup in normal menu_task context.
+         * No XIMR work from this callback.
+         */
+        testlv4_lv_cleanup_pending_5d4 = 1;
+        return;
+    }
+
+    /*
+     * TESTGM18B-A:
+     * renewable Canon LiveView host 0x4A committed.
+     *
+     * Stop here and hand control to the existing dedicated
+     * layer1 ML lifecycle.
+     *
+     * No Q, no PLAY and no keepalive.
+     */
+    /*
+     * G6J2W:
+     *
+     * CURRENT_GUI_MODE alone is not sufficient to release the
+     * Zebra transition curtain.
+     *
+     * Require the GraphicSystemFinish transaction that occurred
+     * after our pre-request generation snapshot to have completed.
+     */
+    /*
+     * G6J3H-R9-GS-EXACT-TIMELINE
+     *
+     * Independent READ-ONLY observation.
+     * Do not reuse these values for the lifecycle decision below;
+     * the original gate remains byte-for-byte logically unchanged.
+     */
+    if (testlv15b_lv_gs_token_armed_5d4)
+    {
+        unsigned int gd5d4_g6j3h_r9_gen_now =
+            testlv15b_lv_gs_read_5d4(
+                GD5D4_G6J2W_GS_GEN_ADDR
+            );
+
+        unsigned int gd5d4_g6j3h_r9_busy_now =
+            testlv15b_lv_gs_read_5d4(
+                GD5D4_G6J2W_GS_BUSY_ADDR
+            );
+
+        gd5d4_g1_mark_gs_poll(
+            (uint32_t)CURRENT_GUI_MODE,
+            testlv15b_lv_gs_gen_before_5d4,
+            gd5d4_g6j3h_r9_gen_now,
+            gd5d4_g6j3h_r9_busy_now
+        );
+    }
+
+    if (
+        CURRENT_GUI_MODE == 0x4A &&
+        testlv15b_lv_gs_token_armed_5d4 &&
+        testlv15b_lv_gs_read_5d4(
+            GD5D4_G6J2W_GS_GEN_ADDR
+        ) != testlv15b_lv_gs_gen_before_5d4 &&
+        testlv15b_lv_gs_read_5d4(
+            GD5D4_G6J2W_GS_BUSY_ADDR
+        ) == 0
+    )
+    {
+        gd5d4_g1_mark_gs_handoff(
+            testlv15b_lv_gs_gen_before_5d4,
+            testlv15b_lv_gs_read_5d4(
+                GD5D4_G6J2W_GS_GEN_ADDR
+            ),
+            testlv15b_lv_gs_read_5d4(
+                GD5D4_G6J2W_GS_BUSY_ADDR
+            )
+        );
+
+        /*
+         * GD-D6-ZEBRA31Y-G6J2Z-LIVE-BRIDGE-CUTOFF
+         *
+         * G6J2W has now proven:
+         *
+         *   CURRENT_GUI_MODE == 0x4A
+         *   generation changed
+         *   GraphicSystemFinish busy == 0
+         *
+         * Stop new Zebra publication NOW.
+         *
+         * An already-running Zebra frame remains serialized by
+         * BMP_LOCK; first ML publication uses the same lock.
+         */
+        gd5d4_z31y_late_handoff_inhibit = 1;
+
+        /*
+         * G1: first observed real Canon 0 -> 0x4A commit.
+         */
+        gd5d4_g1_mark_mode4a();
+
+        /*
+         * TESTNS16E-RC4:
+         * fresh LV hidden-Q transaction.
+         */
+        testlv15d_q_host_exit_armed_5d4 = 0;
+
+        testlv15b_lv_q_host_pending_5d4 = 0;
+        testlv15b_lv_q_host_poll_count_5d4 = 0;
+        testlv15b_lv_gs_token_armed_5d4 = 0;
+
+        /*
+         * TESTLV15D-A:
+         * establish t=0 only after Canon really committed Q.
+         */
+        /*
+         * TESTLV15D-B:
+         * start periodic Q-host keepalive timing from the
+         * actual Canon Q commit.
+         */
+        /*
+         * TESTGM18F-C1:
+         * start renewable 0x4A lease timing from actual commit.
+         */
+        testlv15d_q_host_last_refresh_ms_5d4 =
+            (unsigned int)get_ms_clock();
+
+        /*
+         * Reuse the already HW-proven TESTLV6 rendering and
+         * close lifecycle.
+         *
+         * Historical variable name says "no_host"; TESTLV15B
+         * now keeps Canon Q logically underneath while layer0
+         * remains visually hidden.
+         */
+        testlv6_lv_menu_no_host_5d4 = 1;
+
+        /*
+         * TESTGM18B-D:
+         *
+         * Retire the legacy +5000 ms TESTLV4 cleanup after a
+         * SUCCESSFUL 0x4A host commit.
+         *
+         * GM18B-A/B/C all lost ML at ~6 s, matching this timer.
+         *
+         * Entry/commit failure handling remains intact elsewhere.
+         * No delayed callback is required once 0x4A has committed
+         * and menu_open() is explicitly requested below.
+         */
+        give_semaphore(gui_sem);
+        return;
+    }
+
+    testlv15b_lv_q_host_poll_count_5d4++;
+
+    /*
+     * 100 polls * 10 ms ~= 1 second maximum.
+     */
+    if (testlv15b_lv_q_host_poll_count_5d4 < 100)
+    {
+        delayed_call(
+            10,
+            testlv15b_lv_q_host_poll_cbr,
+            0
+        );
+
+        return;
+    }
+
+    /*
+     * Timeout:
+     * request normal-context curtain cleanup only.
+     */
+    testlv15b_lv_q_host_pending_5d4 = 0;
+    testlv15b_lv_q_host_poll_count_5d4 = 0;
+    testlv15b_lv_gs_token_armed_5d4 = 0;
+    testlv4_lv_cleanup_pending_5d4 = 1;
+}
+
+
+
+/*
+ * TESTLV15C — hidden Q#2 LiveView host exit.
+ *
+ * At entry:
+ *
+ *   menu_shown = 0
+ *   Canon Q host still logically active
+ *   Canon layer0 still OFF
+ *   ML layer1 still visible
+ *
+ * Send Q#2 while layer1 covers the transition.
+ *
+ * Delayed callback performs NO XIMR operations.
+ */
+static void
+testlv15c_lv_q_exit_cbr()
+{
+    if (!testlv15c_lv_q_exit_stage_5d4)
+        return;
+
+    /*
+     * Never change Canon host underneath a reopened ML menu.
+     */
+    if (menu_shown)
+    {
+        testlv15c_lv_q_exit_stage_5d4 = 0;
+        testlv15c_lv_q_exit_poll_count_5d4 = 0;
+        testlv15c_lv_q_exit_stable_count_5d4 = 0;
+        return;
+    }
+
+    /*
+     * If LiveView disappeared, release the curtain using
+     * the existing safe menu_task cleanup path.
+     */
+    /*
+     * TESTNS16B:
+     * LV15C Q#2 exit is also valid for normal-shooting copycat.
+     * Abort only if we are in neither supported host.
+     */
+    if (
+        !lv_5d4 &&
+        !testns16b_shoot_copycat_active_5d4
+    )
+    {
+        testlv15c_lv_q_exit_stage_5d4 = 0;
+        testlv15c_lv_q_exit_poll_count_5d4 = 0;
+        testlv15c_lv_q_exit_stable_count_5d4 = 0;
+        testlv4_lv_cleanup_pending_5d4 = 1;
+        return;
+    }
+
+    /*
+     * Stage 1:
+     * Q host should still be committed.
+     */
+    if (testlv15c_lv_q_exit_stage_5d4 == 1)
+    {
+        /*
+         * If Canon already left Q, just reveal normal LV.
+         */
+        if (CURRENT_GUI_MODE != 0x29)
+        {
+            testlv15c_lv_q_exit_stage_5d4 = 0;
+            testlv15c_lv_q_exit_poll_count_5d4 = 0;
+            testlv4_lv_cleanup_pending_5d4 = 1;
+            return;
+        }
+
+        /*
+         * Q #2.
+         *
+         * Native HW test:
+         * Q while Quick Control is active returns directly
+         * to normal LiveView.
+         */
+        fake_simple_button(BGMT_Q);
+
+        testlv15c_lv_q_exit_stage_5d4 = 2;
+        testlv15c_lv_q_exit_poll_count_5d4 = 0;
+        testlv15c_lv_q_exit_stable_count_5d4 = 0;
+
+        delayed_call(
+            10,
+            testlv15c_lv_q_exit_cbr,
+            0
+        );
+
+        return;
+    }
+
+    /*
+     * Stage 2:
+     * keep ML layer1 covering Canon until Q really exited.
+     */
+    if (testlv15c_lv_q_exit_stage_5d4 == 2)
+    {
+        /*
+         * TESTNS16F-B:
+         *
+         * Do not reveal Canon on the first transient sample
+         * outside Q mode.
+         *
+         * Require 15 consecutive 10 ms observations with
+         * CURRENT_GUI_MODE != 0x29.
+         *
+         * If Q appears again during the window, restart the
+         * stability counter from zero.
+         */
+        if (CURRENT_GUI_MODE != 0x29)
+        {
+            testlv15c_lv_q_exit_stable_count_5d4++;
+
+            if (
+                testlv15c_lv_q_exit_stable_count_5d4 < 15
+            )
+            {
+                delayed_call(
+                    10,
+                    testlv15c_lv_q_exit_cbr,
+                    0
+                );
+
+                return;
+            }
+
+            /*
+             * Stable outside Q for >=150 ms.
+             *
+             * menu_task performs the HW-proven:
+             *
+             *   Canon layer0 ON
+             *   layer1 blank
+             *   layer1 disable
+             */
+            testlv15c_lv_q_exit_stage_5d4 = 0;
+            testlv15c_lv_q_exit_poll_count_5d4 = 0;
+            testlv15c_lv_q_exit_stable_count_5d4 = 0;
+
+            testlv4_lv_cleanup_pending_5d4 = 1;
+            return;
+        }
+
+        /*
+         * Returned/still in Q:
+         * any partial exit observation was transient.
+         */
+        testlv15c_lv_q_exit_stable_count_5d4 = 0;
+
+        testlv15c_lv_q_exit_poll_count_5d4++;
+
+        if (testlv15c_lv_q_exit_poll_count_5d4 < 100)
+        {
+            delayed_call(
+                10,
+                testlv15c_lv_q_exit_cbr,
+                0
+            );
+
+            return;
+        }
+
+        /*
+         * ~1 second timeout.
+         *
+         * Prefer revealing Canon Q over leaving layer1 stuck.
+         */
+        testlv15c_lv_q_exit_stage_5d4 = 0;
+        testlv15c_lv_q_exit_poll_count_5d4 = 0;
+        testlv15c_lv_q_exit_stable_count_5d4 = 0;
+        testlv4_lv_cleanup_pending_5d4 = 1;
+        return;
+    }
+
+    testlv15c_lv_q_exit_stage_5d4 = 0;
+    testlv15c_lv_q_exit_poll_count_5d4 = 0;
+    testlv15c_lv_q_exit_stable_count_5d4 = 0;
+}
+
+
+
+/*
+ * TESTGM17C-A — wait for hidden Canon PLAY host
+ * in normal shooting.
+ *
+ * At this point:
+ *
+ *   layer1 = frozen shooting GUI
+ *   layer0 = OFF
+ *   ML     = still closed
+ *
+ * Unlike TESTNS16B:
+ *
+ *   NO fake Q
+ *   NO mode 0x29
+ *   NO Q keepalive
+ *
+ * Historical testns16b_* state-variable names are retained
+ * temporarily to keep this first comparison patch surgical.
+ *
+ * No XIMR operation is permitted from this callback.
+ */
+static void
+testgm17c_shoot_play_host_poll_cbr()
+{
+    if (!testns16b_shoot_q_host_pending_5d4)
+        return;
+
+    /*
+     * This transaction belongs only to ordinary non-LV shooting.
+     * Electronic Level remains on its frozen M1 lifecycle.
+     */
+    if (
+        menu_shown ||
+        lv_5d4 ||
+        level_host_active_5d4()
+    )
+    {
+        testns16b_shoot_q_host_pending_5d4 = 0;
+        testns16b_shoot_q_host_poll_count_5d4 = 0;
+        testns16b_shoot_copycat_active_5d4 = 0;
+
+        testlv4_lv_cleanup_pending_5d4 = 1;
+        return;
+    }
+
+    /*
+     * Canon PLAY host committed.
+     *
+     * M1 HW testing already demonstrated that GUIMODE_PLAY
+     * gives ML native logical wheel routing without allowing
+     * MAIN to modify Tv.
+     *
+     * Reuse TESTLV6's dedicated layer1 renderer, but unlike
+     * LiveView there is now a real Canon logical host below it.
+     */
+    if (CURRENT_GUI_MODE == GUIMODE_PLAY)
+    {
+        testns16b_shoot_q_host_pending_5d4 = 0;
+        testns16b_shoot_q_host_poll_count_5d4 = 0;
+
+        testns16b_shoot_copycat_active_5d4 = 1;
+
+        /*
+         * Historical variable name:
+         * here it means "dedicated layer1 ML renderer".
+         */
+        testlv6_lv_menu_no_host_5d4 = 1;
+
+        give_semaphore(gui_sem);
+        return;
+    }
+
+    testns16b_shoot_q_host_poll_count_5d4++;
+
+    if (testns16b_shoot_q_host_poll_count_5d4 < 100)
+    {
+        delayed_call(
+            10,
+            testgm17c_shoot_play_host_poll_cbr,
+            0
+        );
+
+        return;
+    }
+
+    /*
+     * ~1 s timeout.
+     *
+     * Request compositor cleanup from menu_task context.
+     * Do not perform XIMR work here.
+     */
+    testns16b_shoot_q_host_pending_5d4 = 0;
+    testns16b_shoot_q_host_poll_count_5d4 = 0;
+    testns16b_shoot_copycat_active_5d4 = 0;
+
+    /*
+     * If PLAY never committed, request shooting mode again
+     * before revealing Canon.
+     */
+    SetGUIRequestMode(0);
+
+    testlv4_lv_cleanup_pending_5d4 = 1;
+}
+
 
 static void piggyback_canon_menu()
 {
@@ -5635,13 +9092,229 @@ static void piggyback_canon_menu()
     int new_gui_mode = GUIMODE_ML_MENU;
     if (!new_gui_mode) return;
     if (sensor_cleaning) return;
+
+#ifdef CONFIG_5D4
+    /*
+     * TESTLV6:
+     *
+     * LiveView itself is the host.
+     *
+     * Canon GUI layer0 is already hidden and layer1 is already
+     * displaying our curtain. Do not request GUIMODE_ML_MENU,
+     * PLAY, Q or any other Canon GUI transition.
+     */
+    if (testlv6_lv_menu_no_host_5d4)
+    {
+        /*
+         * TESTNS16B:
+         * TESTLV6's dedicated-layer renderer is now also reused
+         * by ordinary shooting copycat mode.
+         */
+        ml_menu_opened_from_lv_5d4 =
+            lv_5d4 ? 1 : 0;
+
+        ml_menu_opened_from_level_5d4 = 0;
+        ml_menu_no_host_5d4 = 0;
+
+        /*
+         * TESTGM18D-B:
+         *
+         * Naked 0x4A never executes NotifyBoxHide().
+         * Remove this side effect only from the LiveView
+         * persistent-host experiment.
+         */
+        if (!(
+            lv_5d4 &&
+            CURRENT_GUI_MODE == 0x4A
+        ))
+        {
+            NotifyBoxHide();
+        }
+
+        return;
+    }
+#endif
+
     if (gui_state == GUISTATE_MENUDISP) return;
     NotifyBoxHide();
-    if (new_gui_mode != (int)CURRENT_GUI_MODE) 
-    { 
+
+#ifdef CONFIG_5D4
+
+    /*
+     * Electronic Level path: Canon's backing mode was established
+     * before menu_open(), so no Canon mode transition is allowed here.
+     */
+    if (ml_menu_level_host_prepared_5d4)
+    {
+        /*
+         * TESTLV13B E:
+         * ML opens on prepared Electronic-Level host.
+         */
+        testlv13b_capture_5d4(
+            &testlv13b_e_5d4
+        );
+
+        /*
+         * TESTLV14B phase E:
+         * ML is now opening on the prepared PLAY host.
+         */
+        testlv14b_phase_5d4 = 5;
+
+        ml_menu_level_host_prepared_5d4 = 0;
+
+        ml_menu_opened_from_lv_5d4 = 0;
+        ml_menu_opened_from_level_5d4 = 1;
+        ml_menu_no_host_5d4 = 0;
+
+
+        menu_redraw_full();
+
+#ifdef FEATURE_VRAM_RGBA
+        refresh_yuv_from_rgb();
+
+
+#endif
+
         start_redraw_flood();
+
+        return;
+    }
+#endif
+
+
+#ifdef CONFIG_5D4
+    /*
+     * Snapshot before SetGUIRequestMode can alter Canon GUI/LV state.
+     */
+    ml_menu_opened_from_lv_5d4 = lv_5d4 ? 1 : 0;
+
+
+    ml_menu_opened_from_level_5d4 =
+        (!lv_5d4 && level_host_active_5d4()) ? 1 : 0;
+
+    /* TEST238: plain normal shooting needs no Canon backing GUI. */
+    ml_menu_no_host_5d4 =
+        (
+            !lv_5d4 &&
+            CURRENT_GUI_MODE == 0 &&
+            !ml_menu_opened_from_level_5d4
+        ) ? 1 : 0;
+
+    if (ml_menu_no_host_5d4)
+        return;
+#endif
+
+    if (new_gui_mode != (int)CURRENT_GUI_MODE)
+    {
+#ifdef CONFIG_5D4
+
+        if (ml_menu_opened_from_level_5d4)
+        {
+            menu_redraw_full();
+#ifdef FEATURE_VRAM_RGBA
+            refresh_yuv_from_rgb();
+#endif
+        }
+#endif
+
+        start_redraw_flood();
+        #ifdef CONFIG_5D4
+        if (lv_5d4)
+        {
+            extern int test149_5d4_gdraw_begin_rgba(
+                uint32_t **buffer,
+                uint32_t *pitch,
+                uint32_t *ox,
+                uint32_t *oy
+            );
+            extern int test149_5d4_gdraw_present_rgba(void);
+
+            menu_redraw_full();
+
+            /*
+             * GHOST05-SUPPRESS-LEGACY-LV-PREPRESENT
+             *
+             * Zebra-only TESTLV6 entry already owns the dedicated
+             * layer1 lifecycle.
+             *
+             * GHOST03/GHOST04 hardware correlation proved that a rare
+             * extra A/B present may occur after FAD06A clear-both and
+             * before the authoritative TESTLV6 menu publisher.
+             *
+             * Do not allow this historical LiveView pre-present path
+             * to compete with TESTLV6 during that specific ownership
+             * window.
+             *
+             * Keep menu_redraw_full(), bmp_off() and the following
+             * SetGUIRequestMode() behavior unchanged.
+             *
+             * Histogram/Waveform/non-Zebra combinations retain the
+             * existing path.
+             */
+            if (!(
+                    gd5d4_layer1_menu_entry_pending &&
+                    gd5d4_z31y_zebra_only_scope_now()
+                ))
+            {
+                uint32_t *dst = 0;
+                uint32_t pitch = 0;
+                uint32_t ox = 0;
+                uint32_t oy = 0;
+
+                if (test149_5d4_gdraw_begin_rgba(
+                        &dst, &pitch, &ox, &oy) == 0)
+                {
+                    uint8_t *src = bmp_vram();
+
+                    if (src)
+                    {
+                        for (uint32_t y = 0; y < 480; y++)
+                        {
+                            uint8_t *in = src + BM(0, y);
+                            uint32_t *out =
+                                dst + (y + oy) * pitch + ox;
+
+                            for (uint32_t x = 0; x < 720; x++)
+                                out[x] = indexed2rgb(in[x]);
+                        }
+
+                        test149_5d4_gdraw_present_rgba();
+                    }
+                }
+            }
+
+            bmp_off();
+        } // mask out the underlying Canon menu :)
+#else
         if (lv) bmp_off(); // mask out the underlying Canon menu :)
-        SetGUIRequestMode(new_gui_mode); msleep(200); 
+#endif
+        SetGUIRequestMode(new_gui_mode);
+#ifdef CONFIG_5D4
+        /*
+         * 5D4: LiveView needs a longer Canon GUI settling time.
+         * Outside LiveView, use a shorter transition to minimize
+         * the visible Canon backing frame.
+         */
+
+        if (ml_menu_opened_from_level_5d4)
+            msleep(20);
+        else
+            msleep(lv_5d4 ? 125 : 75);
+
+        if (ml_menu_opened_from_lv_5d4)
+        {
+            extern void test147_5d4_gdraw_disable(void);
+            extern int test161_5d4_gdraw_blank_keepalive(void);
+
+            menu_redraw_full();
+            refresh_yuv_from_rgb();
+
+            /* TEST196: graceful layer1 -> Canon handoff */
+msleep(20);            test161_5d4_gdraw_blank_keepalive();            test147_5d4_gdraw_disable();
+        }
+#else
+        msleep(200);
+#endif
         // bmp will be enabled after first redraw
     }
 #endif
@@ -5650,29 +9323,154 @@ static void piggyback_canon_menu()
 static void close_canon_menu()
 {
 #ifdef GUIMODE_ML_MENU
+#ifdef CONFIG_5D4
+    /*
+     * TESTLV6:
+     * no Canon GUI mode was ever entered.
+     */
+    if (testlv6_lv_menu_no_host_5d4)
+    {
+        /*
+         * TESTGM17C-A:
+         *
+         * Normal shooting DOES have a Canon logical host:
+         * GUIMODE_PLAY.
+         *
+         * Keep layer1 covering the entire transition while Canon
+         * returns to shooting mode 0.
+         *
+         * LiveView Q-host remains untouched and returns exactly
+         * as TESTLV15C expects.
+         */
+        if (
+            !lv_5d4 &&
+            testns16b_shoot_copycat_active_5d4
+        )
+        {
+            SetGUIRequestMode(0);
+
+            /*
+             * Wait up to ~1 second for Canon shooting mode.
+             *
+             * No XIMR operation occurs while the Canon mode is
+             * changing. menu_close() removes layer1 afterwards.
+             */
+            for (int i = 0; i < 100; i++)
+            {
+                if (CURRENT_GUI_MODE == 0)
+                    break;
+
+                msleep(10);
+            }
+        }
+
+        /*
+         * TESTGM18B-A — LiveView 0x4A exit.
+         *
+         * Keep ML layer1 visible while Canon relinquishes the
+         * invisible 0x4A input host.
+         *
+         * Only after CURRENT_GUI_MODE returns to 0 will the
+         * existing menu_close() lifecycle restore Canon layer0
+         * and blank/disable ML layer1.
+         */
+        if (lv_5d4)
+        {
+            SetGUIRequestMode(0);
+
+            for (int i = 0; i < 100; i++)
+            {
+                if (CURRENT_GUI_MODE == 0)
+                    break;
+
+                msleep(10);
+            }
+        }
+
+        return;
+    }
+
+    /* TEST238: no Canon mode was entered in normal shooting. */
+    if (ml_menu_no_host_5d4)
+        return;
+#endif
     if (CURRENT_GUI_MODE == 0) return;
     if (sensor_cleaning) return;
+
+#ifdef CONFIG_5D4
+    /*
+     * 5D4 LiveView:
+     * GUIMODE_ML_MENU (0x48) itself puts Canon into
+     * GUISTATE_MENUDISP. Do not abort close_canon_menu()
+     * in that specific case, otherwise Canon never leaves
+     * the ML backing dialog and the LV button stops working.
+     */
+    if (gui_state == GUISTATE_MENUDISP &&
+        !ml_menu_opened_from_lv_5d4)
+        return;
+#else
     if (gui_state == GUISTATE_MENUDISP) return;
+#endif
+#ifdef CONFIG_5D4
+    if (ml_menu_opened_from_lv_5d4)
+    {
+        /*
+         * 5D4 LiveView:
+         * GUIMODE_ML_MENU (0x48) creates a Canon MENUDISP
+         * backing dialog. Close it explicitly.
+         *
+         * Do not use the current value of 'lv' here.
+         */
+        bmp_off();
+        SetGUIRequestMode(0);
+
+        /*
+         * Wait up to ~1 second for Canon to leave MENUDISP.
+         */
+        for (int i = 0; i < 20; i++)
+        {
+            if (gui_state != GUISTATE_MENUDISP)
+                break;
+
+            msleep(50);
+        }
+
+    }
+    else
+    {
+        /*
+         * Normal shooting / PLAY path.
+         */
+        SetGUIRequestMode(0);
+        msleep(100);
+    }
+#else
     if (lv) bmp_off(); // mask out the underlying Canon menu :)
     SetGUIRequestMode(0);
     msleep(100);
+#endif
     // bitmap will be re-enabled in the caller
 #endif
 #ifdef CONFIG_5DC
     //~ forces the 5dc screen to turn off for ML menu.
-    if (DISPLAY_IS_ON && !HALFSHUTTER_PRESSED) 
+    if (DISPLAY_IS_ON && !HALFSHUTTER_PRESSED)
         fake_simple_button(BGMT_MENU);
     msleep(50);
 #endif
 }
 
-static void menu_open() 
-{ 
+static void menu_open()
+{
+#ifdef CONFIG_5D4
+    if (!get_halfshutter_pressed())
+        tesths2a_halfshutter_close_armed_5d4 = 0;
+#endif
+
     if (menu_shown)
         return;
 
     DryosDebugMsg(0, 15, "in menu_open");
-    
+
     // start in my menu, if configured
     /*
     if (start_in_my_menu)
@@ -5689,7 +9487,7 @@ static void menu_open()
         fake_simple_button(BGMT_MENU);
     msleep(50);
 #endif
-    
+
     menu_lv_transparent_mode = 0;
     submenu_level = 0;
     edit_mode = 0;
@@ -5697,48 +9495,339 @@ static void menu_open()
     menu_help_active = 0;
     keyrepeat = 0;
     menu_shown = 1;
+
+#ifdef CONFIG_5D4
+    /*
+     * G1: menu_shown has become authoritative.
+     * RAM only.
+     */
+    gd5d4_g1_mark_menu_shown();
+#endif
+
     //~ menu_hidden_should_display_help = 0;
     if (lv)
         menu_zebras_mirror_dirty = 1;
 
     piggyback_canon_menu();
+
+
+#ifdef CONFIG_5D4
+    /*
+     * TESTGM18D-A:
+     *
+     * Renewable LiveView host 0x4A is already providing native
+     * MAIN/REAR ownership and ML renders on dedicated layer1.
+     *
+     * Do NOT disable Canon's front buffer for this one host.
+     *
+     * GM18F: naked 0x4A has a natural ~6 s lease; all ML-host tests so far
+     * return autonomously to mode 0 after ~6 s.
+     *
+     * This is distinct from the XIMR layer0 enable/disable test.
+     */
+    if (!(
+        lv_5d4 &&
+        testlv6_lv_menu_no_host_5d4 &&
+        CURRENT_GUI_MODE == 0x4A
+    ))
+    {
+        canon_gui_disable_front_buffer(0);
+    }
+#else
     canon_gui_disable_front_buffer(0);
+#endif
+
     if (lv && EXT_MONITOR_CONNECTED)
         clrscr();
 
 #if !defined(CONFIG_XF605)
+#ifdef CONFIG_5D4
+    /*
+     * TESTGM18D-B:
+     *
+     * Naked 0x4A also never executes CancelDateTimer().
+     * Do not alter Canon timer state during this differential.
+     */
+    if (!(
+        lv_5d4 &&
+        testlv6_lv_menu_no_host_5d4 &&
+        CURRENT_GUI_MODE == 0x4A
+    ))
+    {
+        CancelDateTimer();
+    }
+#else
     CancelDateTimer();
 #endif
+#endif
+
     menu_redraw_full();
 }
 
-static void menu_close() 
-{ 
+static void menu_close()
+{
+#ifdef CONFIG_5D4
+    gd5d4_r27e_on_close();
+
+    /* R26W: capture once, before menu state is changed. */
+    if (menu_shown && gd5d4_r26w_arm)
+    {
+        unsigned int flags = 0;
+
+        if (get_halfshutter_pressed())
+            flags |= 1U;
+        if (tesths2a_halfshutter_close_armed_5d4)
+            flags |= 2U;
+        if (redraw_flood_stop)
+            flags |= 4U;
+        if (lv_5d4)
+            flags |= 8U;
+        if (testlv6_lv_menu_no_host_5d4)
+            flags |= 16U;
+        if (DISPLAY_IS_ON)
+            flags |= 32U;
+
+        gd5d4_r26w_mode =
+            (unsigned int)CURRENT_GUI_MODE;
+        gd5d4_r26w_gui_state =
+            (unsigned int)gui_state;
+        gd5d4_r26w_flags = flags;
+        gd5d4_r26w_last_pollmask =
+            gd5d4_r26w_pollmask;
+        gd5d4_r26w_last_guard =
+            gd5d4_r26w_guard_hits;
+
+        gd5d4_r26y_delta_ms =
+            gd5d4_r26y_origin
+                ? ((unsigned int)get_ms_clock() -
+                   gd5d4_r26y_start_ms)
+                : 0U;
+
+        gd5d4_r26w_close_count++;
+        gd5d4_r26w_arm = 0;
+    }
+#endif
+
+
     if (!menu_shown)
         return;
+
+
+
     menu_shown = false;
+
+
 
     customize_mode = 0;
     update_disp_mode_bits_from_params();
 
     lens_focus_stop();
     menu_lv_transparent_mode = 0;
-    
+
+#ifdef CONFIG_5D4
+    /*
+     * TESTHS5A:
+     *
+     * HS4C3 proved that "ML -> black -> ML -> Canon" contains
+     * no second menu_open().
+     *
+     * The second ML is therefore stale dedicated-layer content.
+     *
+     * Remove that content BEFORE Canon performs PLAY->shooting.
+     * Keep Canon layer0 hidden until the existing post-transition
+     * cleanup restores it.
+     */
+    if (
+        tesths5a_halfshutter_teardown_5d4 &&
+        !lv_5d4 &&
+        DISPLAY_IS_ON &&
+        testlv6_lv_menu_no_host_5d4 &&
+        testns16b_shoot_copycat_active_5d4 &&
+        level_curtain_active_5d4
+    )
+    {
+        test161_5d4_gdraw_blank_keepalive();
+        test147_5d4_gdraw_disable();
+
+        level_curtain_active_5d4 = 0;
+        level_curtain_opaque_5d4 = 0;
+        level_curtain_auto_prearmed_5d4 = 0;
+        testlv2_lv_curtain_visible_5d4 = 0;
+    }
+#endif
+
     close_canon_menu();
     canon_gui_enable_front_buffer(0);
 
+
     #ifdef FEATURE_VRAM_RGBA
-    // we need to blank the indexed RGB buffer with transparent black,
-    // to remove ML menus.  Otherwise, floating elements that we want
-    // to display over Canon GUI will trigger redraw, and we'll display
-    // ML menu elements too.
+#ifdef CONFIG_5D4
+    /*
+     * In LiveView, clear ML's RGBA contents normally.
+     * Outside LiveView, Canon owns the active RGBA OSD
+     * surface, so do not zero that surface here.
+     */
+    /*
+     * TESTLV6:
+     *
+     * ML never occupied Canon layer0, therefore clrscr() must not
+     * zero Canon's LiveView OSD surface on this close path.
+     */
+    if (
+        lv_5d4 &&
+        !testlv6_lv_menu_no_host_5d4
+    )
+        clrscr();
+#else
     clrscr();
-    #endif
+#endif
+#endif
 
+#ifdef CONFIG_5D4
+    /*
+     * 5D4: redraw() blocks when closing the ML menu from LiveView.
+     * clrscr() has already removed the ML overlay, so skip this
+     * redraw only while LiveView is active.
+     */
+    if (!lv_5d4)
+        redraw();
+#else
     redraw();
+#endif
+#ifdef CONFIG_5D4
+    if (ml_menu_opened_from_lv_5d4 || lv_5d4)
+        bmp_on();
 
+    /*
+     * TESTLV6 — safe menu_task-context handoff.
+     *
+     * TESTLV3/4/5 HW PASS established that these XIMR operations
+     * are safe from normal menu_task / GUI-event lifecycle context.
+     *
+     * Keep layer1 visible until Canon layer0 is restored.
+     */
+    if (testlv6_lv_menu_no_host_5d4)
+    {
+        /*
+         * TESTLV15C:
+         *
+         * TESTLV15B-RC3 keeps Canon Quick Control logically
+         * active underneath ML.
+         *
+         * If Canon is still in mode 0x29:
+         *
+         *   DO NOT restore layer0 yet.
+         *   DO NOT remove layer1 yet.
+         *
+         * Keep ML covering the screen and send hidden Q#2 only
+         * after menu_close() has completely returned.
+         */
+        if (
+            CURRENT_GUI_MODE == 0x29 &&
+            (
+                lv_5d4 ||
+                testns16b_shoot_copycat_active_5d4
+            )
+        )
+        {
+            testlv4_lv_cleanup_pending_5d4 = 0;
+
+            testlv15c_lv_q_exit_stage_5d4 = 1;
+            testlv15c_lv_q_exit_poll_count_5d4 = 0;
+
+            /*
+             * TESTNS16F-A — Q-host quiet window.
+             *
+             * TESTNS16E-RC4 proved that merely blocking new
+             * same-state keepalives after root DELETE does not
+             * eliminate the intermittent visible-Q exit.
+             *
+             * Keep layer1 covering the screen for 500 ms before
+             * Q#2, allowing any already-issued Canon/MPU Q refresh
+             * to settle before requesting the opposite transition.
+             *
+             * No XIMR work occurs from the callback.
+             */
+            delayed_call(
+                500,
+                testlv15c_lv_q_exit_cbr,
+                0
+            );
+        }
+        else
+        {
+            /*
+             * Existing TESTLV6 HW-proven fallback.
+             *
+             * If Q host is unexpectedly gone already, restore
+             * Canon immediately exactly as RC3 did.
+             */
+            testlv4_lv_cleanup_pending_5d4 = 0;
+            testlv2_lv_curtain_visible_5d4 = 0;
+
+            if (testlv5_canon_layer0_disabled_5d4)
+            {
+                testlv5_5d4_canon_gui_layer_enable(1);
+                testlv5_canon_layer0_disabled_5d4 = 0;
+            }
+
+            if (level_curtain_active_5d4)
+            {
+                test161_5d4_gdraw_blank_keepalive();
+                test147_5d4_gdraw_disable();
+
+                level_curtain_active_5d4 = 0;
+                level_curtain_opaque_5d4 = 0;
+                level_curtain_auto_prearmed_5d4 = 0;
+            }
+
+            testlv6_lv_menu_no_host_5d4 = 0;
+
+            /*
+             * TESTNS16B:
+             * release normal-shooting copycat ownership too.
+             */
+            testns16b_shoot_copycat_active_5d4 = 0;
+            testns16b_shoot_q_host_pending_5d4 = 0;
+            testns16b_shoot_q_host_poll_count_5d4 = 0;
+
+            testlv15c_lv_q_exit_stage_5d4 = 0;
+            testlv15c_lv_q_exit_poll_count_5d4 = 0;
+        }
+    }
+
+    tesths5a_halfshutter_teardown_5d4 = 0;
+
+    ml_menu_opened_from_lv_5d4 = 0;
+    ml_menu_no_host_5d4 = 0;
+    ml_menu_opened_from_level_5d4 = 0;
+
+    /*
+     * TEST262E-Q-REFRESH
+     *
+     * menu_shown is already false, Canon front buffer is enabled
+     * and the no-host lifecycle is complete.
+     *
+     * Delay the synthetic Q slightly to avoid re-entering Canon
+     * GUI handling from inside the close transition itself.
+     */
+    if (test262e_q_refresh_pending)
+    {
+        test262e_q_refresh_pending = 0;
+        delayed_call(80, test262e_q_refresh_cbr, 0);
+    }
+    /* FOCUS03: certify close completion only after every menu host/curtain
+     * flag is retired. The worker still requires inactive layer1 + safe LV.
+     */
+    if (!testlv6_lv_menu_no_host_5d4 && !level_curtain_active_5d4 &&
+        !testlv4_lv_cleanup_pending_5d4 && !ml_menu_no_host_5d4)
+        gd5d4_focus_menu_close_complete();
+#else
     if (lv)
         bmp_on();
+#endif
+
+
 }
 
 /*
@@ -5749,7 +9838,7 @@ void show_welcome_screen()
         piggyback_canon_menu();
         canon_gui_disable();
         clrscr();
-        bmp_printf(FONT_LARGE, 50, 100, 
+        bmp_printf(FONT_LARGE, 50, 100,
             "  Welcome to Magic Lantern!  \n"
             "                             \n"
             "Press DELETE to open ML menu.");
@@ -5764,25 +9853,53 @@ menu_task( void* unused )
     extern int ml_started;
     while (!ml_started)
         msleep(100);
-    
+
     debug_menu_init();
-    
+
     int initial_mode = 0; // shooting mode when menu was opened (if changed, menu should close)
-    
+
     TASK_LOOP
     {
+#ifdef CONFIG_5D4
+        /*
+         * NS16D2-CLEAN1:
+         * retired TESTLV13A continuous diagnostic sampling.
+         */
+        /*
+         * NS16D2-CLEAN1:
+         * retired TESTLV14A SwitchFromPartner hook.
+         *
+         * Do not install the old passive 0x4D30 wrapper during
+         * current input-routing tests.
+         */
+#endif
+
         int keyrepeat_active = keyrepeat &&
             (menu_shown || arrow_keys_shortcuts_active());
-        
+
         int transparent_menu_magic_zoom =
             should_draw_zoom_overlay() && menu_lv_transparent_mode;
 
-        int dt = 
+        int dt =
             (keyrepeat_active)
                 ?   /* repeat delay when holding a key */
                     COERCE(100 + keyrep_countdown*5, 20, 100)
                 :   /* otherwise (no keys held) */
                     (transparent_menu_magic_zoom ? 2000 : 500 );
+
+#ifdef CONFIG_5D4
+        /*
+         * TESTLV15C:
+         * service Q#2 exit / XIMR cleanup promptly.
+         */
+        if (
+            testlv15c_lv_q_exit_stage_5d4 ||
+            testlv4_lv_cleanup_pending_5d4
+        )
+        {
+            dt = 20;
+        }
+#endif
 
         int rc = take_semaphore( gui_sem, dt );
 
@@ -5825,16 +9942,52 @@ menu_task( void* unused )
                 config_menu_reload_flags();
                 menu_flags_load_dirty = 0;
             }
-            
+
             if (menu_shown)
             {
                 /* should we still display the menu? */
                 if (sensor_cleaning ||
                     initial_mode != shooting_mode ||
-                    gui_state == GUISTATE_MENUDISP ||
-                    (!DISPLAY_IS_ON && CURRENT_GUI_MODE != GUIMODE_PLAY))
+                    (
+                        gui_state == GUISTATE_MENUDISP &&
+                        !testlv6_lv_menu_no_host_5d4
+                    ) ||
+                    (
+                        !DISPLAY_IS_ON &&
+                        CURRENT_GUI_MODE != GUIMODE_PLAY &&
+                        !(
+                            lv_5d4 &&
+                            testlv6_lv_menu_no_host_5d4 &&
+                            CURRENT_GUI_MODE == 0x4A
+                        )
+                    ))
                 {
+
+
+                    /* R26W: record polling close conditions.
+                     * Never alter the close decision.
+                     */
+                    if (gd5d4_r26w_arm)
+                    {
+                        gd5d4_r26w_pollmask =
+                            (sensor_cleaning ? 1U : 0U) |
+                            (initial_mode != shooting_mode
+                                ? 2U : 0U) |
+                            ((gui_state == GUISTATE_MENUDISP &&
+                              !testlv6_lv_menu_no_host_5d4)
+                                ? 4U : 0U) |
+                            ((!DISPLAY_IS_ON &&
+                              CURRENT_GUI_MODE != GUIMODE_PLAY &&
+                              !(lv_5d4 &&
+                                testlv6_lv_menu_no_host_5d4 &&
+                                CURRENT_GUI_MODE == 0x4A))
+                                ? 8U : 0U);
+                    }
+
                     /* close ML menu */
+#ifdef CONFIG_5D4
+                    gd5d4_r27e_note(4U);
+#endif
                     gui_stop_menu();
                     continue;
                 }
@@ -5849,6 +10002,137 @@ menu_task( void* unused )
             else
             {
                 /* menu no longer displayed */
+
+#ifdef CONFIG_5D4
+
+                /*
+                 * TESTLV4 — safe-context LiveView cleanup.
+                 *
+                 * The delayed callback above only sets a flag.
+                 *
+                 * Perform the exact TESTLV3 HW-PASS
+                 * blank + disable sequence here, from menu_task's
+                 * normal closed-menu polling context.
+                 */
+                if (testlv4_lv_cleanup_pending_5d4)
+                {
+                    /* GRAPHS08: a delayed old-session cleanup must not
+                     * dismantle a newly owned entry/menu curtain. Recheck
+                     * after acquiring the same lock as the entry renderer.
+                     * Keep the request pending while ownership is live.
+                     */
+                    BMP_LOCK(
+                        if (testlv4_lv_cleanup_pending_5d4 && !menu_shown &&
+                            !gd5d4_layer1_menu_entry_pending)
+                        {
+
+                    testlv4_lv_cleanup_pending_5d4 = 0;
+                    testlv2_lv_curtain_visible_5d4 = 0;
+
+                    /*
+                     * TESTLV5:
+                     *
+                     * Restore Canon GUI while frozen layer1 is still
+                     * covering the transition. Remove layer1 only
+                     * afterwards.
+                     */
+                    if (testlv5_canon_layer0_disabled_5d4)
+                    {
+                        testlv5_5d4_canon_gui_layer_enable(1);
+                        testlv5_canon_layer0_disabled_5d4 = 0;
+                    }
+
+                    if (level_curtain_active_5d4)
+                    {
+                        test161_5d4_gdraw_blank_keepalive();
+                        test147_5d4_gdraw_disable();
+
+                        level_curtain_active_5d4 = 0;
+                        level_curtain_opaque_5d4 = 0;
+                        level_curtain_auto_prearmed_5d4 = 0;
+                    }
+
+                    /*
+                     * TESTLV6:
+                     * timeout happened while menu never opened.
+                     */
+                    testlv6_lv_menu_no_host_5d4 = 0;
+
+
+                    /*
+                     * TESTNS16B:
+                     * Q#2 has committed and compositor ownership
+                     * has now returned to Canon.
+                     */
+                    testns16b_shoot_copycat_active_5d4 = 0;
+                    testns16b_shoot_q_host_pending_5d4 = 0;
+                    testns16b_shoot_q_host_poll_count_5d4 = 0;
+                
+                        }
+                    )
+                }
+
+
+                /*
+                 * Prearm layer1 while the Electronic Level is idle and
+                 * stable. This periodic check generates no Canon GUI
+                 * event. Release it if the level disappears unused.
+                 */
+                if (
+                    !level_ml_entry_stage_5d4 &&
+                    !level_ml_entry_armed_5d4
+                )
+                {
+                    int level_now =
+                        (
+                            !lv_5d4 &&
+                            DISPLAY_IS_ON &&
+                            level_host_active_5d4()
+                        );
+
+                    if (level_now)
+                    {
+                        if (!level_curtain_active_5d4)
+                        {
+                            int rc =
+                                level_curtain_prearm_5d4();
+
+                            if (rc == 0)
+                                level_curtain_auto_prearmed_5d4 = 1;
+
+                        }
+                        else if (
+                            !level_curtain_opaque_5d4 &&
+                            !level_curtain_auto_prearmed_5d4
+                        )
+                        {
+                            /*
+                             * Adopt a transparent prearm created by
+                             * the old DELETE fallback before this
+                             * periodic check had a chance to run.
+                             */
+                            level_curtain_auto_prearmed_5d4 = 1;
+                        }
+                    }
+                    else if (level_curtain_auto_prearmed_5d4)
+                    {
+                        /*
+                         * User left the level without entering ML.
+                         * Remove only a layer owned by N-D.
+                         */
+                        if (level_curtain_active_5d4)
+                        {
+                            level_curtain_disable_5d4();
+                        }
+                        else
+                        {
+                            level_curtain_auto_prearmed_5d4 = 0;
+                        }
+
+                    }
+                }
+#endif
+
                 /* if we changed anything in the menu, save config */
                 extern int config_autosave;
                 if (config_autosave && (config_dirty || menu_flags_save_dirty) && NOT_RECORDING && !ml_shutdown_requested)
@@ -5875,7 +10159,7 @@ menu_task_minimal( void* unused )
             // We woke up after 1 second
             continue;
         }
-        
+
         //~ canon_gui_toggle();
         //~ menu_shown = !canon_gui_disabled();
         //~ extern void* test_dialog;
@@ -5968,7 +10252,7 @@ static void select_menu_recursive(struct menu * selected_menu, const char * entr
             }
         }
 
-        if ((menu == selected_menu) && entry_name) 
+        if ((menu == selected_menu) && entry_name)
         {
             /* select the requested menu entry from this menu */
             struct menu_entry * selected_entry = 0;
@@ -5980,7 +10264,7 @@ static void select_menu_recursive(struct menu * selected_menu, const char * entr
                     break;
                 }
             }
-            
+
             if (selected_entry)
             {
                 /* update selection flag for all entries from this menu */
@@ -6173,7 +10457,7 @@ static void longpress_check(int timer, void * opaque)
         redraw();
         return;
     }
-    
+
     if (longpress->pressed)
     {
         longpress->count++;
@@ -6290,12 +10574,777 @@ static struct longpress qset_longpress = {
 #endif
 
 // this should work on most cameras
+#ifdef CONFIG_5D4
+extern void gd5d4_g10q_delete_snapshot(uint32_t stage);
+#endif
 int handle_ml_menu_erase(struct event *event)
 {
+
+#ifdef CONFIG_5D4
+    if (event->param == BGMT_TRASH && !IS_FAKE(event))
+        gd5d4_g10q_delete_snapshot(1U);
+
+    /*
+     * Electronic Level uses a real Canon dialog and cannot use the
+     * normal no-host DELETE path. Freeze the current level frame first,
+     * then run Canon's GUI transition behind the XIMR curtain.
+     */
+    if (
+        event->param == BGMT_TRASH &&
+        !menu_shown &&
+        !lv_5d4 &&
+        level_host_active_5d4()
+    )
+    {
+
+
+        if (!level_curtain_active_5d4)
+        {
+            level_curtain_prearm_5d4();
+
+            return 0;
+        }
+
+        /*
+         * Ignore repeated DELETE while Q/PLAY transaction is
+         * already running.
+         */
+        if (level_ml_entry_stage_5d4)
+            return 0;
+
+        if (!level_curtain_opaque_5d4)
+        {
+            int rc =
+                level_curtain_present_snapshot_5d4();
+
+
+            if (rc != 0)
+                return 0;
+
+
+            level_ml_entry_armed_5d4 = 1;
+
+            level_ml_entry_stage_5d4 = 1;
+            level_ml_entry_poll_count_5d4 = 0;
+            ml_menu_level_host_prepared_5d4 = 0;
+
+            /*
+             * Independent recovery path if Q/PLAY never completes.
+             */
+            delayed_call(
+                1500,
+                level_ml_entry_failsafe_cbr,
+                0
+            );
+
+            /*
+             * TESTLV13B A:
+             * Electronic Level immediately before fake Q.
+             */
+            testlv13b_reset_5d4();
+
+            testlv13b_capture_5d4(
+                &testlv13b_a_5d4
+            );
+
+            /*
+             * TESTLV14B phase B.
+             *
+             * All following SwitchFromPartner traffic occurs after
+             * the synthetic Q has been issued.
+             */
+            testlv14b_phase_5d4 = 2;
+
+            fake_simple_button(BGMT_Q);
+
+            delayed_call(
+                10,
+                level_ml_entry_cbr,
+                0
+            );
+
+            return 0;
+        }
+
+        /*
+         * Opaque but no transaction running:
+         * recovery/manual cleanup after an abnormal abort.
+         */
+        level_curtain_disable_5d4();
+        level_ml_entry_armed_5d4 = 0;
+
+
+        return 0;
+    }
+#endif
+
+
 // SJE if we get here, ML GUI is almost working!
 //    DryosDebugMsg(0, 15, "in handle_ml_menu_erase");
     if (dofpreview)
         return 1; // don't open menu when DOF preview is locked
+
+
+#ifdef CONFIG_5D4
+    /*
+     * TESTGM17C-A — NORMAL SHOOTING COPYCAT + PLAY HOST.
+     *
+     * Ordinary shooting / INFO display currently present as
+     * external Canon GUI mode 0.
+     *
+     * Sequence under test:
+     *
+     *   current Canon shooting GUI
+     *      -> opaque snapshot on dedicated layer1
+     *      -> hide Canon layer0
+     *      -> SetGUIRequestMode(GUIMODE_PLAY)
+     *      -> wait CURRENT_GUI_MODE == GUIMODE_PLAY
+     *      -> open ML on dedicated layer1
+     *
+     * Critically:
+     *
+     *   NO synthetic Q
+     *   NO hidden mode 0x29
+     *   NO Q keepalive
+     *
+     * M1 remains untouched.
+     * LiveView remains on TESTLV15 Q-host.
+     */
+    if (
+        event->param == BGMT_TRASH &&
+        !menu_shown &&
+        !lv_5d4 &&
+        DISPLAY_IS_ON &&
+        CURRENT_GUI_MODE == 0 &&
+        !level_host_active_5d4()
+    )
+    {
+        /*
+         * Historical pending-variable name retained for this
+         * surgical A/B host test.
+         */
+        if (testns16b_shoot_q_host_pending_5d4)
+            return 0;
+
+        /*
+         * Dedicated layer1 MUST be initialized before the
+         * Canon GUI transition.
+         */
+        if (!level_curtain_active_5d4)
+        {
+            int rc =
+                level_curtain_prearm_5d4();
+
+            if (rc != 0)
+                return 0;
+        }
+
+        /*
+         * Normal shooting has no moving YUV image to preserve:
+         * use the HW-proven opaque snapshot.
+         */
+        int rc =
+            level_curtain_present_snapshot_5d4();
+
+        if (rc != 0)
+        {
+            level_curtain_disable_5d4();
+            return 0;
+        }
+
+        /*
+         * Frozen shooting GUI is now visible on layer1.
+         * Hide live Canon layer0 before requesting PLAY.
+         */
+        rc =
+            testlv5_5d4_canon_gui_layer_enable(0);
+
+        if (rc != 0)
+        {
+            level_curtain_disable_5d4();
+            return 0;
+        }
+
+        testlv5_canon_layer0_disabled_5d4 = 1;
+        testlv2_lv_curtain_visible_5d4 = 1;
+        testlv4_lv_cleanup_pending_5d4 = 0;
+
+        testns16b_shoot_copycat_active_5d4 = 0;
+        testns16b_shoot_q_host_pending_5d4 = 1;
+        testns16b_shoot_q_host_poll_count_5d4 = 0;
+
+        /*
+         * Cancel stale Q-exit state.
+         *
+         * This normal-shooting transaction will not use it.
+         */
+        testlv15c_lv_q_exit_stage_5d4 = 0;
+        testlv15c_lv_q_exit_poll_count_5d4 = 0;
+        testlv15c_lv_q_exit_stable_count_5d4 = 0;
+
+        /*
+         * TESTGM17C-A:
+         *
+         * Direct Canon PLAY logical host.
+         * Layer0 is already hidden, therefore any backing Canon
+         * frame remains visually covered by the shooting snapshot.
+         */
+        SetGUIRequestMode(GUIMODE_PLAY);
+
+        delayed_call(
+            10,
+            testgm17c_shoot_play_host_poll_cbr,
+            0
+        );
+
+        /*
+         * Existing state-only failsafe.
+         * Actual XIMR recovery remains in menu_task.
+         */
+        delayed_call(
+            1500,
+            testlv4_lv_cleanup_request_cbr,
+            0
+        );
+
+        return 0;
+    }
+#endif
+
+
+
+
+
+
+
+
+#ifdef CONFIG_5D4
+    /*
+     * TESTGM18A4 — naked 0x4A Canon host probe.
+     *
+     * Intentionally runs before the normal TESTLV2/LV15
+     * LiveView ML-entry lifecycle.
+     *
+     * DELETE #1:
+     *   normal LV mode 0 -> SetGUIRequestMode(0x4A)
+     *
+     * DELETE #2:
+     *   -> SetGUIRequestMode(0)
+     *
+     * No ML menu is opened.
+     * No curtain/layer manipulation.
+     * No fake Q.
+     *
+     * TESTGM18B-A:
+     * naked probe retired while 0x4A is used as the ML host.
+     */
+    if (
+        0 &&
+        event->param == BGMT_TRASH &&
+        !menu_shown &&
+        lv_5d4
+    )
+    {
+        if (!testgm18a_lv_host_probe_active_5d4)
+        {
+            /*
+             * Start only from ordinary LV mode 0.
+             *
+             * If Canon is already in another dialog, leave it
+             * untouched rather than stacking GUI transitions.
+             */
+            if (CURRENT_GUI_MODE != 0)
+                return 0;
+
+            testgm18a_lv_host_probe_active_5d4 = 1;
+
+            SetGUIRequestMode(0x4A);
+
+            return 0;
+        }
+
+        /*
+         * Explicitly close the candidate host.
+         *
+         * Historical 5D4 code used SetGUIRequestMode(0)
+         * to leave the 0x48/MENUDISP backing dialog.
+         */
+        SetGUIRequestMode(0);
+
+        testgm18a_lv_host_probe_active_5d4 = 0;
+
+        return 0;
+    }
+#endif
+
+
+#ifdef CONFIG_5D4
+    /*
+     * TESTLV2:
+     *
+     * DELETE #1:
+     *   prearm layer1 and present the frozen Canon LV GUI.
+     *
+     * No timer and no automatic cleanup.
+     *
+     * DELETE #2:
+     *   disable layer1 directly, deliberately skipping the
+     *   transparent blank-frame handoff used by M1.
+     */
+    if (
+        event->param == BGMT_TRASH &&
+        !menu_shown &&
+        lv_5d4
+    )
+    {
+        /*
+         * GHOST08B-ENTRY-SINGLEFLIGHT
+         *
+         * DELETE #1 starts LV -> ML.
+         *
+         * Until ML has actually committed and zebra.c clears
+         * entry_pending, consume every further DELETE.
+         *
+         * IMPORTANT:
+         * this latch belongs ONLY to ML ENTRY.
+         * It does not survive ML -> LV exit and therefore does
+         * not prevent a legitimate new menu entry afterwards.
+         */
+        /*
+         * GHOST09A:
+         * a new LV -> ML ENTRY may start only when neither the
+         * previous ENTRY nor the previous ML -> LV EXIT owns the
+         * transition.
+         */
+        /*
+         * GHOST10C-EXIT-LIFECYCLE-TRACE
+         *
+         * Keep ENTRY and EXIT single-flight semantics unchanged.
+         * A stale EXIT latch may emit one diagnostic snapshot,
+         * but only after its diagnostic helper considers the
+         * transaction old enough to be genuinely stuck.
+         */
+        if (gd5d4_layer1_menu_entry_pending)
+        {
+            gd5d4_g10q_delete_snapshot(2U);
+            return 0;
+        }
+
+        if (gd5d4_z31y_exit_pending)
+        {
+            gd5d4_g10q_delete_snapshot(3U);
+            gd5d4_g10c_dump_exit_diag_if_blocked();
+            return 0;
+        }
+
+        gd5d4_g10q_delete_snapshot(4U);
+        int gd5d4_g6j2z_zebra_only = 0;
+#if defined(FEATURE_HISTOGRAM)
+        /*
+         * GD-D6-HIST3G:
+         * synchronous ownership handoff.
+         *
+         * menu_open() occurs asynchronously through gui_sem.
+         * Stop the active Global Draw publisher before any
+         * curtain/menu layer1 transaction begins.
+         */
+        /*
+         * GD-D6-ZEBRA31Y-G6J2Z-LIVE-BRIDGE-CUTOFF
+         *
+         * Strict Zebra-only entry no longer freezes Canon YUV.
+         *
+         * Keep pending EARLY on purpose: Z31Y-F1 uses it to keep
+         * READY-driven Zebra alive across GUI mode 0 -> 0x4A.
+         *
+         * Histogram/Waveform and other Global Draw combinations
+         * preserve the previous G6J2B freeze path unchanged.
+         */
+        gd5d4_g6j2z_zebra_only =
+            gd5d4_z31y_zebra_only_scope_now();
+
+        /*
+         * GHOST10A:
+         * remember what this ML session actually came from.
+         *
+         * Do not query test147_5d4_gdraw_active again on EXIT;
+         * menu ownership may legitimately have changed it.
+         */
+        gd5d4_ghost10_zebra_menu_session_5d4 =
+            gd5d4_g6j2z_zebra_only ? 1 : 0;
+
+        gd5d4_z31y_late_handoff_inhibit = 0;
+
+        if (!gd5d4_g6j2z_zebra_only)
+        {
+            int gd5d4_g6j2b_pin_rc =
+                gd5d4_g6j2_yuv_freeze_begin();
+
+            (void)gd5d4_g6j2b_pin_rc;
+        }
+
+        gd5d4_layer1_menu_entry_pending = 1;
+
+        /*
+         * G1 t=0:
+         * physical DELETE has synchronously transferred ownership.
+         * RAM only; no FIO.
+         */
+        gd5d4_g1_start_entry_trace();
+        gd5d4_ghost03_reset_5d4();
+
+        /*
+         * G6J3H-R11-EARLY-ZEBRA-CUTOFF
+         *
+         * R9 proved that the visible Zebra/menu-entry lag is the
+         * intentional Zebra-only bridge waiting roughly 170 ms for
+         * Canon GraphicSystemFinish.
+         *
+         * At physical DELETE ownership:
+         *
+         *  1. prevent any NEW Zebra publication immediately;
+         *  2. serialize against an already-running Zebra render;
+         *  3. make BOTH dedicated layer1 buffers transparent;
+         *  4. leave layer1 enabled and let the existing Canon
+         *     GraphicSystemFinish/menu lifecycle continue unchanged.
+         *
+         * BMP_LOCK is essential here: an in-flight Zebra render must
+         * finish BEFORE the transparent clear, otherwise it could
+         * republish stale Zebra after the clear.
+         *
+         * Zebra-only only. Histogram/Waveform retain G6J2B.
+         */
+        if (
+            gd5d4_g6j2z_zebra_only &&
+            test147_5d4_gdraw_active
+        )
+        {
+            /*
+             * FAD05-LIVE-FADE-FRESH-FRAMES
+             *
+             * FAD06A-45MS-LIVE-FADE-TUNE
+             *
+             * Same live/fresh-frame architecture as FAD05.
+             * Only shorten the three visual dwell intervals:
+             *
+             *     20 ms -> 15 ms
+             *
+             * Total pre-host fade:
+             *
+             *     ~60 ms -> ~45 ms
+             *
+             * Goal: reduce the final small geometry separation
+             * without changing alpha levels or lifecycle ordering.
+
+             *
+             * Keep the existing Z31Y entry bridge alive while the
+             * fade runs.
+             *
+             * Unlike FAD04A:
+             *
+             *   late_handoff_inhibit stays ZERO during the fade.
+             *
+             * This allows the READY/ACTIVE-driven Zebra worker to
+             * keep publishing fresh geometry during the pre-host
+             * interval.
+             *
+             * The visible frame is also attenuated immediately,
+             * so the fade does not depend on Canon producing a new
+             * frame exactly at each 20 ms step.
+             *
+             * ALL work still completes BEFORE the unchanged
+             * SetGUIRequestMode(0x4A) path below.
+             */
+            /* GHOST10T: fresh geometry per75/50/25 alpha level;
+             * GHOST10V: successful10ms dwells outside BMP_LOCK.
+             */
+            gd5d4_z31y_late_handoff_inhibit = 0;
+            int gd5d4_fad05_rc = gd5d4_g10t_entry_fade_frame(192U);
+            if (gd5d4_fad05_rc == 0)
+            {
+                msleep(10);
+                gd5d4_fad05_rc = gd5d4_g10t_entry_fade_frame(128U);
+            }
+            if (gd5d4_fad05_rc == 0)
+            {
+                msleep(10);
+                gd5d4_fad05_rc = gd5d4_g10t_entry_fade_frame(64U);
+            }
+            if (gd5d4_fad05_rc == 0) msleep(10);
+
+            /*
+             * Final R11 safety boundary.
+             *
+             * From here onward NO new Zebra publication is allowed.
+             *
+             * BMP_LOCK waits for an already-running fresh-frame
+             * renderer to finish before both dedicated surfaces
+             * become transparent.
+             */
+            gd5d4_r61_stamp(0U);
+            gd5d4_z31y_late_handoff_inhibit = 1;
+
+            BMP_LOCK(
+                gd5d4_r61_stamp(1U);
+                test26e_5d4_gdraw_clear_both_keepalive();
+                gd5d4_r61_stamp(2U);
+            )
+
+            /*
+             * Restore ordinary rendering alpha before the later
+             * ML-menu/live lifecycle can observe this state.
+             */
+            gd5d4_fad05_alpha_scale_5d4 = 255U;
+
+            (void)gd5d4_fad05_rc;
+        }
+#endif
+
+        if (!testlv2_lv_curtain_visible_5d4)
+        {
+            /*
+             * GD-D6-ZEBRA25A-SEAMLESS-MENU-HANDOFF
+             *
+             * If Global Draw already owns dedicated layer1, R11 has
+             * already made both Zebra buffers transparent while keeping
+             * layer1 alive as the transition curtain.
+             *
+             * The synchronous menu-entry-pending flag above already
+             * stops further Global Draw publication.
+             *
+             * Do not replace the transparent layer1 with a Canon GUI
+             * snapshot; ML will replace it with its first menu frame.
+             */
+            if (
+                test147_5d4_gdraw_active &&
+                gd5d4_g6j2z_zebra_only
+            )
+            {
+                /*
+                 * G6J2Z:
+                 *
+                 * The already-visible dedicated layer1 surface,
+                 * now transparent after the R11 cutoff, IS the
+                 * transition surface.
+                 *
+                 * No YUV redirect.
+                 * No G6J1 full-frame RGB/alpha composite.
+                 *
+                 * Logical curtain flags are retained so existing
+                 * cleanup/lifecycle code remains authoritative.
+                 */
+                level_curtain_active_5d4 = 1;
+                level_curtain_opaque_5d4 = 0;
+                level_curtain_auto_prearmed_5d4 = 0;
+            }
+            else if (test147_5d4_gdraw_active)
+            {
+                int g6j1_rc = -1;
+
+                /*
+                 * G6J2A:
+                 *
+                 * First freeze the displayed YUV frame.
+                 * This operation is intentionally before the
+                 * expensive G6J1 RGB/alpha composite.
+                 *
+                 * If YUV redirect cannot be established, G6J1
+                 * still runs unchanged as fallback.
+                 */
+                /*
+                 * G6J2B:
+                 * ACTIVE was already pinned at the very start of
+                 * physical DELETE, before Zebra publication was
+                 * stopped.
+                 */
+
+                /*
+                 * Existing G6J1 full composite.
+                 *
+                 * While this runs, G6J2A keeps the frozen YUV
+                 * pointer asserted once per output row.
+                 */
+                BMP_LOCK(
+                    g6j1_rc =
+                        gd5d4_g6j1_present_snapshot();
+                )
+
+                /*
+                 * G6J1's opaque layer1 snapshot is now visible
+                 * (or G6J1 failed and ordinary G6F will continue).
+                 *
+                 * In either case, relinquish our temporary YUV
+                 * redirect immediately.
+                 */
+                gd5d4_g6j2_yuv_freeze_end();
+
+                level_curtain_active_5d4 = 1;
+
+                level_curtain_opaque_5d4 =
+                    (g6j1_rc == 0);
+
+                level_curtain_auto_prearmed_5d4 = 0;
+            }
+            else
+            {
+                if (!level_curtain_active_5d4)
+                {
+                    int rc =
+                        level_curtain_prearm_5d4();
+
+                    if (rc != 0)
+                        return 0;
+                }
+
+                int rc =
+                    testlv2_present_gui_snapshot_5d4();
+
+                if (rc != 0)
+                    return 0;
+            }
+
+            /*
+             * TESTGM18B-B:
+             *
+             * Keep Canon layer0 ENABLED underneath dedicated
+             * ML layer1.
+             *
+             * GM18F proved naked 0x4A uses a renewable ~6 s lease
+             * while Canon layer0 is active.
+             *
+             * 0x4A itself draws no visible Canon dialog, so test
+             * whether disabling layer0 was the cause of the ~6 s
+             * ownership loss observed in GM18B-A.
+             *
+             * Do not touch XIMR layer0 ownership here.
+             */
+            /*
+             * TESTGM18F-C4-v2:
+             *
+             * Restore the HW-tested B-A compositor isolation:
+             * frozen Canon GUI remains on dedicated layer1,
+             * while live Canon GUI layer0 is hidden.
+             *
+             * GM18F proved the old ~6 s failure was the native
+             * renewable 0x4A lease, not layer0 suppression.
+             */
+            if (testlv5_5d4_canon_gui_layer_enable(0) != 0)
+            {
+                test161_5d4_gdraw_blank_keepalive();
+                test147_5d4_gdraw_disable();
+
+                level_curtain_active_5d4 = 0;
+                level_curtain_opaque_5d4 = 0;
+                level_curtain_auto_prearmed_5d4 = 0;
+
+                return 0;
+            }
+
+            testlv5_canon_layer0_disabled_5d4 = 1;
+            testlv2_lv_curtain_visible_5d4 = 1;
+            testlv4_lv_cleanup_pending_5d4 = 0;
+
+            /*
+         * TESTLV15B:
+         *
+         * HW-proven state already exists here:
+         *
+         *   moving LiveView YUV
+         *   + frozen Canon GUI on dedicated layer1
+         *   + Canon GUI layer0 OFF
+         *
+         * Do NOT open ML immediately.
+         *
+         * First request Canon's native LiveView Quick Control
+         * host and wait for:
+         *
+         *   CURRENT_GUI_MODE == 0x29
+         *
+         * Native HW test certified that this host:
+         *
+         *   keeps LiveView moving
+         *   prevents MAIN from changing Tv
+         *   routes MAIN as GUI navigation
+         *
+         * Canon Q stays logically active underneath ML.
+         * Canon layer0 stays visually hidden.
+         *
+         * Absolutely NO GUIMODE_PLAY request.
+         */
+        testlv15b_lv_q_host_pending_5d4 = 1;
+        testlv15b_lv_q_host_poll_count_5d4 = 0;
+
+        /*
+         * TESTLV15C:
+         * new ML entry cancels any stale Q#2 exit state.
+         */
+        testlv15c_lv_q_exit_stage_5d4 = 0;
+        testlv15c_lv_q_exit_poll_count_5d4 = 0;
+        testlv15c_lv_q_exit_stable_count_5d4 = 0;
+
+        /*
+         * TESTGM18B-A:
+         *
+         * Direct renewable Canon LiveView host.
+         *
+         * No synthetic Q.
+         * No mode 0x29.
+         * No keepalive.
+         */
+
+
+        /*
+         * GD-D6-ZEBRA31Y-G6J2W-READONLY-COMMIT-GATE
+         *
+         * Snapshot BEFORE SetGUIRequestMode(0x4A).
+         *
+         * This prevents a fast Canon GraphicSystemFinish from
+         * completing before the first asynchronous 10 ms poll
+         * and becoming indistinguishable from the previous state.
+         *
+         * READ ONLY.
+         */
+        testlv15b_lv_gs_gen_before_5d4 =
+            testlv15b_lv_gs_read_5d4(
+                GD5D4_G6J2W_GS_GEN_ADDR
+            );
+
+        testlv15b_lv_gs_token_armed_5d4 = 1;
+
+        gd5d4_g1_mark_raw4a(0);
+
+        SetGUIRequestMode(0x4A);
+
+        gd5d4_g1_mark_raw4a(1);
+
+        delayed_call(
+            10,
+            testlv15b_lv_q_host_poll_cbr,
+            0
+        );
+
+        /*
+         * Independent recovery if Q never commits.
+         *
+         * TESTLV4 callback itself does not perform XIMR work.
+         */
+        delayed_call(
+            1500,
+            testlv4_lv_cleanup_request_cbr,
+            0
+        );
+
+        return 0;
+        }
+
+        /*
+         * TESTLV4:
+         *
+         * Curtain lifecycle is automatic.
+         * Consume repeated DELETE while waiting for menu_task cleanup.
+         */
+        return 0;
+    }
+#endif
 
 // SJE useful for logging buttons
 //    DryosDebugMsg(0, 15, "event->param 0x%x", event->param);
@@ -6357,6 +11406,110 @@ int handle_ml_menu_erase(struct event *event)
     MEM(0x115d4) = 0x0000ffff;
 #endif
 
+#ifdef CONFIG_5D4
+    /*
+     * TEST262A-DELETE-SUBMENU-BACK
+     *
+     * In the 5D4 normal-shooting no-host menu, BGMT_TRASH must
+     * behave as "back" while inside a submenu.
+     *
+     * The generic handler below toggles gui_sem, which closes the
+     * entire ML menu. In no-host mode this created the misleading
+     * two-DELETE behavior confirmed by TEST261.
+     */
+    if (
+        event->param == BGMT_TRASH &&
+        (
+            ml_menu_no_host_5d4 ||
+            ml_menu_opened_from_level_5d4 ||
+            testlv6_lv_menu_no_host_5d4
+        ) &&
+        menu_shown &&
+        submenu_level > 0
+    )
+    {
+        menu_close_submenu();
+        menu_redraw_full();
+        return 0;
+    }
+#endif
+
+#ifdef CONFIG_5D4
+    /*
+     * TESTNS16E-RC4 — stop hidden-Q keepalive immediately.
+     *
+     * Submenu DELETE has already returned before this point,
+     * therefore this is root-close only.
+     */
+    if (
+        event->param == BGMT_TRASH &&
+        !IS_FAKE(event) &&
+        menu_shown &&
+        submenu_level == 0 &&
+        testlv6_lv_menu_no_host_5d4 &&
+        (
+            CURRENT_GUI_MODE == 0x29 ||
+            CURRENT_GUI_MODE == 0x4A
+        )
+    )
+    {
+        testlv15d_q_host_exit_armed_5d4 = 1;
+
+        /*
+         * GHOST09A:
+         * strict Zebra-only ML exit becomes a single-flight
+         * transaction. The alpha ramp itself starts only after
+         * menu_shown really falls.
+         */
+        /*
+         * GHOST10A:
+         * EXIT scope is the scope captured on ENTRY.
+         *
+         * This makes every Zebra-only ML session symmetrical:
+         *
+         *     entry Zebra-only -> exit fade always armed.
+         */
+        /* GHOST11C: features may have changed while the menu was open.
+         * Keep the captured session for cleanup if all features were disabled.
+         */
+        if (gd5d4_ghost10_zebra_menu_session_5d4 || gd5d4_g11c_exit_scope_now())
+        {
+            gd5d4_z31y_menu_exit_arm();
+
+            /*
+             * Consumed by this exit transaction.
+             * A later ML session must establish its own scope.
+             */
+            gd5d4_ghost10_zebra_menu_session_5d4 = 0;
+        }
+    }
+#endif
+
+#ifdef CONFIG_5D4
+    /*
+     * TEST262E-Q-REFRESH
+     *
+     * Arm only for:
+     *   - physical DELETE
+     *   - ML currently visible
+     *   - normal-shooting no-host mode
+     *   - root menu
+     *
+     * Do not consume DELETE here: the existing code below must
+     * give gui_sem and perform the normal menu_close().
+     */
+    if (
+        event->param == BGMT_TRASH &&
+        !IS_FAKE(event) &&
+        ml_menu_no_host_5d4 &&
+        menu_shown &&
+        submenu_level == 0
+    )
+    {
+        test262e_q_refresh_pending = 1;
+    }
+#endif
+
     if (event->param == BGMT_TRASH ||
         #ifdef CONFIG_TOUCHSCREEN
         event->param == BGMT_TOUCH_2_FINGER ||
@@ -6370,6 +11523,10 @@ int handle_ml_menu_erase(struct event *event)
 
         if (gui_state == GUISTATE_IDLE || (gui_menu_shown() && !beta_should_warn()))
         {
+#ifdef CONFIG_5D4
+            if (gui_menu_shown())
+                gd5d4_r27e_note(5U);
+#endif
             give_semaphore( gui_sem );
             return 0;
         }
@@ -6389,7 +11546,7 @@ int handle_ml_menu_erase(struct event *event)
 }
 
 int handle_longpress_events(struct event * event)
-{    
+{
 #ifdef CONFIG_LONG_PRESS_JOYSTICK_MENU
     /* also trigger menu by a long joystick press */
     switch (event->param)
@@ -6600,7 +11757,7 @@ int handle_quick_access_menu_items(struct event * event)
         #endif
         {
             select_menu("Expo", 0);
-            give_semaphore( gui_sem ); 
+            give_semaphore( gui_sem );
             return 0;
         }
         #ifdef CURRENT_GUI_MODE_2
@@ -6610,7 +11767,7 @@ int handle_quick_access_menu_items(struct event * event)
         #endif
         {
             select_menu("Focus", 0);
-            give_semaphore( gui_sem ); 
+            give_semaphore( gui_sem );
             return 0;
         }
     }
@@ -6689,7 +11846,7 @@ static void menu_reload_flags(char* filename)
     uint32_t flags, usage_counter_l, usage_counter_s;
 
     while ((i = menu_parse_flags_line(
-                    buf, i, size, &prev, 
+                    buf, i, size, &prev,
                     &menu_name, &entry_name,
                     &flags, &usage_counter_l, &usage_counter_s)) >= 0)
     {
@@ -6722,7 +11879,7 @@ static int menu_save_unloaded_flags(char* filename, char * cfg, int cfglen)
     uint32_t flags, usage_counter_l, usage_counter_s;
 
     while ((i = menu_parse_flags_line(
-                    buf, i, size, &prev, 
+                    buf, i, size, &prev,
                     &menu_name, &entry_name,
                     &flags, &usage_counter_l, &usage_counter_s)) >= 0)
     {
@@ -6776,11 +11933,11 @@ static void menu_save_flags(char* filename)
             }
         }
     }
-    
+
     FILE * file = FIO_CreateFile(filename);
     if (!file)
         goto end;
-    
+
     FIO_WriteFile(file, cfg, strlen(cfg));
 
     FIO_CloseFile( file );
@@ -6820,15 +11977,15 @@ void config_menu_save_flags()
             if (strlen(entry->name) == 0 || strlen(menu->name) == 0) unnamed++;
         }
     }
-    
+
     FILE * file = FIO_CreateFile( "ML/LOGS/MENUS.LOG" );
     if (!file)
         return;
-    
+
     FIO_WriteFile(file, cfg, strlen(cfg));
 
     FIO_CloseFile( file );
-    
+
     NotifyBox(5000, "Menu items: %d unnamed.", unnamed);
 end:
     free(cfg);
@@ -6842,7 +11999,7 @@ int menu_get_value_from_script(const char* name, const char* entry_name)
         printf("Menu not found: %s -> %s\n", name, entry_name);
         return INT_MIN;
     }
-    
+
     return MENU_CURRENT_VALUE;
 }
 
@@ -6909,7 +12066,7 @@ int menu_set_str_value_from_script(const char* name, const char* entry_name, cha
 
     // entry_default_display_info is not thread safe
     take_semaphore(menu_sem, 0);
-    
+
     // if it doesn't seem to cycle, cancel earlier
     char first[MENU_MAX_VALUE_LEN];
     char last[MENU_MAX_VALUE_LEN];
@@ -6967,7 +12124,7 @@ int menu_set_str_value_from_script(const char* name, const char* entry_name, cha
             printf("menu.set('%s', '%s'): matched boolean ('%s')\n", entry_name, value, current);
             goto ok; // also success!
         }
-    
+
         /* accept 3500 instead of 3500K, or ON instead of ON,blahblah
          * but not 160 instead of 1600, or 1m instead of 1m10s */
         int len_val = strlen(value);
@@ -6980,7 +12137,7 @@ int menu_set_str_value_from_script(const char* name, const char* entry_name, cha
                 printf("menu.set('%s', '%s'): matched separator (%s)\n", entry_name, value, current);
                 goto ok;
             }
-            
+
             /* requested 10, got 10m? accept (but refuse 105) */
             if (len_cur == len_val + 1 && !isdigit(current[len_val]))
             {
@@ -6995,7 +12152,7 @@ int menu_set_str_value_from_script(const char* name, const char* entry_name, cha
                 goto ok;
             }
         }
-        
+
         if (i > 0 && streq(current, last)) // value not changing?
         {
             if (wait_retries < 5)
@@ -7011,7 +12168,7 @@ int menu_set_str_value_from_script(const char* name, const char* entry_name, cha
             printf("menu.set('%s', '%s'): value not changing (%s)\n", entry_name, value, current);
             break;
         }
-        
+
         if (i > 0 && streq(current, first)) // back to first value? stop here
         {
             if (!wait_after_toggle)
@@ -7048,7 +12205,7 @@ int menu_set_str_value_from_script(const char* name, const char* entry_name, cha
             {
                 /* for reasonable min-max ranges, try every single value */
                 (*(int*)(entry->priv))++;
-                
+
                 if (*(int*)(entry->priv) > entry->max)
                 {
                     *(int*)(entry->priv) = entry->min;
@@ -7082,7 +12239,7 @@ int menu_set_value_from_script(const char* name, const char* entry_name, int val
         printf("Menu not found: %s -> %s\n", name, entry_name);
         return INT_MIN;
     }
-    
+
     if( entry->select ) // special item, we need some heuristics
     {
         // we'll just cycle until either the displayed value or priv field looks alright
@@ -7114,7 +12271,7 @@ int menu_request_image_backend()
 {
     static int last_guimode_request = 0;
     int t = get_ms_clock();
-    
+
     if (CURRENT_GUI_MODE != GUIMODE_PLAY)
     {
         if (t > last_guimode_request + 1000)
@@ -7122,7 +12279,7 @@ int menu_request_image_backend()
             SetGUIRequestMode(GUIMODE_PLAY);
             last_guimode_request = t;
         }
-        
+
         /* not ready, please retry */
         return 0;
     }
@@ -7141,7 +12298,7 @@ int menu_request_image_backend()
             yuv422_buffer_check();
         }
     }
-    
+
     /* not yet ready, please retry */
     return 0;
 }
@@ -7182,7 +12339,7 @@ void run_in_separate_task(void* routine, int argument)
 {
     gui_stop_menu();
     if (!routine) return;
-    
+
     struct cbr * cbr = malloc(sizeof(struct cbr));
     cbr->user_routine = routine;
     cbr->argument = argument;

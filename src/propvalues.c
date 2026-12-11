@@ -240,6 +240,11 @@ PROP_HANDLER(PROP_VIDEO_MODE)
     #endif
 }
 
+/*
+ * 5D4 does not enable the complete CONFIG_LIVEVIEW backend.
+ * Track Canon LiveView separately so incomplete legacy LV code
+ * is not enabled through the global 'lv' state.
+ */
 #if defined(CONFIG_LIVEVIEW) || defined(CONFIG_5D4)
 PROP_HANDLER( PROP_LV_ACTION )
 {

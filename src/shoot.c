@@ -277,7 +277,7 @@ static inline void seconds_clock_update();
 
 static volatile uint64_t microseconds_clock = 0;
 
-int get_seconds_clock(void)
+int get_seconds_clock()
 {
     seconds_clock_update();
 
@@ -286,7 +286,7 @@ int get_seconds_clock(void)
     return seconds_clock;
 }
 
-int get_ms_clock(void)
+int get_ms_clock()
 {
     seconds_clock_update();
 
@@ -296,7 +296,7 @@ int get_ms_clock(void)
     return milliseconds_clock;
 }
 
-uint64_t get_us_clock(void)
+uint64_t get_us_clock()
 {
     seconds_clock_update();
     return microseconds_clock;
@@ -503,6 +503,28 @@ static MENU_UPDATE_FUNC(interval_stop_after_display)
         MENU_SET_WARNING(MENU_WARN_NOT_WORKING, "Not enough space for %d shots (only for %d).", d, avail_shot);
     timelapse_calc_display(entry, info);
 }
+
+#ifdef CONFIG_5D4_133
+/* SHOOT06 C04-C02:
+ * Cycle the intervalometer trigger without the generic
+ * numeric fast-toggle path. No GUI or capture side effects.
+ */
+static MENU_SELECT_FUNC(shoot06_interval_trigger_select)
+{
+    (void)priv;
+
+    if (!delta)
+        return;
+
+    int v = interval_trigger;
+
+    if (v < INTERVAL_TRIGGER_LEAVE_MENU ||
+        v > INTERVAL_TRIGGER_TAKE_PIC)
+        v = INTERVAL_TRIGGER_LEAVE_MENU;
+
+    interval_trigger = (v + (delta < 0 ? 2 : 1)) % 3;
+}
+#endif
 
 static MENU_UPDATE_FUNC(interval_trigger_update)
 {
@@ -1652,7 +1674,7 @@ digital_iso_toggle( void * priv, int sign )
 #ifdef CONFIG_5D4
     /*
      * 5D4 PROP_ISO rejects the upstream 1/8-EV intermediate codes.
-     * Canon's normal 1/3-stop sequence maps to digital offsets
+     * Canon's normal 1/3-stop ISO sequence maps to digital offsets
      * -3, 0 and +3 around each full-stop analog ISO.
      */
     if (sign > 0)
@@ -1850,6 +1872,10 @@ aperture_toggle( void* priv, int sign)
         do {
             a += sign;
 #ifdef CONFIG_5D4
+            /*
+             * EXPO04C-R1:
+             * Do not wrap from one physical lens limit to the other.
+             */
             if (a > lens_info.raw_aperture_max)
             {
                 a = lens_info.raw_aperture_max;
@@ -1885,7 +1911,6 @@ aperture_toggle( void* priv, int sign)
 #ifdef FEATURE_WHITE_BALANCE
 
 #ifdef CONFIG_5D4
-extern volatile int lv_5d4;
 static void canon_auto_wb(void * priv, int sign)
 {
     (void) priv;
@@ -3410,6 +3435,7 @@ static MENU_UPDATE_FUNC(use_af_update)
 extern MENU_UPDATE_FUNC(lcd_release_display);
 
 extern int voice_tags; // beep.c
+
 
 /* SHOOT05-R2: 5D IV menu-only preview.
  * These settings are NOT connected to HDR shooting.
@@ -5247,6 +5273,9 @@ static struct menu_entry shoot_menus[] = {
             {
                 .name = "Start trigger",
                 .priv = &interval_trigger,
+#ifdef CONFIG_5D4_133
+                .select = shoot06_interval_trigger_select,
+#endif
                 .update = interval_trigger_update,
                 .max = 2,
                 .choices = CHOICES("Leave Menu", "Half Shutter", "Take a Pic"),
@@ -5965,6 +5994,7 @@ static struct menu_entry expo_menus[] = {
         .update     = shutter_display,
         .select     = shutter_toggle,
 #ifdef CONFIG_5D4
+        /* EXPO03D: update callback supplies the percentage icon. */
         .icon_type  = IT_AUTO,
 #else
         .icon_type  = IT_PERCENT,
@@ -5979,6 +6009,7 @@ static struct menu_entry expo_menus[] = {
         .update     = aperture_display,
         .select     = aperture_toggle,
 #ifdef CONFIG_5D4
+        /* EXPO04A: update callback supplies the percentage icon. */
         .icon_type  = IT_AUTO,
 #else
         .icon_type  = IT_PERCENT,
@@ -7916,7 +7947,7 @@ shoot_task( void* unused )
             if (interval_stop_after && (int)intervalometer_pictures_taken >= (int)(interval_stop_after))
                 intervalometer_stop();
 
-            if (PLAY_MODE) exit_play_qr_mode();
+            if (PLAY_MODE && !gui_menu_shown()) exit_play_qr_mode();
             
             if (!intervalometer_running) continue; // back to start of shoot_task loop
             if (gui_menu_shown() || get_halfshutter_pressed()) continue;

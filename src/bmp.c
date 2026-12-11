@@ -291,6 +291,14 @@ void rgba_buffer_clear()
 int ml_shutdown_requested = 0;
 #endif
 
+#ifdef CONFIG_5D4
+/*
+ * 5D4 dedicated XIMR layer1 ownership.
+ * When active, do not republish ML's indexed surface into Canon layer0.
+ */
+extern volatile int test147_5d4_gdraw_active;
+#endif
+
 void refresh_yuv_from_rgb_task(void *unused)
 {
     #ifdef CONFIG_COMPOSITOR_DEDICATED_LAYER
@@ -303,7 +311,22 @@ void refresh_yuv_from_rgb_task(void *unused)
     {
         if (ml_refresh_display_needed && !ml_shutdown_requested && DISPLAY_IS_ON)
         {
+#ifdef CONFIG_5D4
+            /*
+             * GD-D6-OWN1:
+             * dedicated layer1 and Canon layer0 must not be published
+             * by two ML paths at the same time.
+             */
+            BMP_LOCK(
+                if (test147_5d4_gdraw_active ||
+                    !gui_menu_shown())
+                    ml_refresh_display_needed = 0;
+                else
+                    refresh_yuv_from_rgb();
+            )
+#else
             refresh_yuv_from_rgb();
+#endif
         }
         msleep(50); // max 20 fps refresh
     }

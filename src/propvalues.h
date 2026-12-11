@@ -35,6 +35,11 @@ extern char camera_serial[32];
 
 #ifndef _DONT_INCLUDE_PROPVALUES_
 extern int lv; // TRUE when LiveView is active
+
+#ifdef CONFIG_5D4
+extern volatile int lv_5d4; // real Canon LV state; 5D4 port only
+#endif
+
 extern int lv_paused; // TRUE if LiveView is paused (in this case, lv is FALSE)
 #endif
 

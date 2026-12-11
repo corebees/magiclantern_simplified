@@ -300,6 +300,49 @@ void _update_vram_params()
     os.off_1610 = 0;
     //~ os.off_169 = (os.y_ex - os.y_ex * 4/3 * 9/16) / 2;
     //~ os.off_1610 = (os.y_ex - os.y_ex * 4/3 * 10/16) / 2;
+#elif defined(CONFIG_5D4)
+    /*
+     * TEST114:
+     * 5D4 CurrentImgAddr buffers rotate with an observed
+     * stride of 0x12C000 bytes:
+     *
+     *     0x12C000 = 1024 * 600 * 2
+     *
+     * Treat the active DispVram surface as YUV422 1024x600.
+     */
+    vram_lv.width = 1024;
+    vram_lv.height = 600;
+
+    /*
+     * TEST122:
+     * Change ONLY the physical row pitch.
+     *
+     * Existing 5D4 lv_vram_dump notes report a 1113600-byte
+     * YUV422 surface in 1080p60:
+     *
+     *     1113600 = 928 * 600 * 2
+     *
+     * This suggests a physical stride of 928 YUV422 pixels,
+     * potentially with an active width around 920 pixels.
+     *
+     * Keep width/height/BM2LV mapping untouched from TEST114
+     * so this test isolates row addressing only.
+     */
+    vram_lv.pitch = 928 * 2;
+
+    /*
+     * ML overlay coordinate space remains 720x480.
+     */
+    os.x0 = 0;
+    os.y0 = 0;
+    os.x_ex = 720;
+    os.y_ex = 480;
+    os.x_max = os.x0 + os.x_ex;
+    os.y_max = os.y0 + os.y_ex;
+    os.off_43 = 0;
+    os.off_169 = 0;
+    os.off_1610 = 0;
+
 #elif defined(CONFIG_80D) || defined(CONFIG_200D) || defined(CONFIG_77D) || defined(CONFIG_850D)\
       || defined(CONFIG_6D2)
     // SJE FIXME we should pull this from the DISP Vram struct or similar,
@@ -439,7 +482,36 @@ void _update_vram_params()
     //~ bm2lv.sy = 1024 * vram_lv.height / (480-48);    
     bm2lv.tx = 0;
     bm2lv.ty = 0;
-    //~ bm2lv.ty = (PLAY_MODE || QR_MODE)? -48 : 0;     
+    //~ bm2lv.ty = (PLAY_MODE || QR_MODE)? -48 : 0;
+#elif defined(CONFIG_5D4)
+    /*
+     * TEST114:
+     * map ML's 720x480 overlay coordinates onto the
+     * 5D4 1024x600 YUV surface.
+     */
+    bm2lv.tx = 0;
+    bm2lv.ty = 0;
+
+    /*
+     * TEST124:
+     *
+     * TEST122 established a 928-pixel physical row stride:
+     *
+     *     pitch = 928 * 2 = 1856 bytes
+     *
+     * Do not map the 720-pixel BMP space onto 1024 pixels,
+     * because that reads approximately 96 pixels beyond each
+     * physical YUV row.
+     *
+     * Map BMP X directly into the 928-pixel row instead.
+     */
+    bm2lv.sx = 1024 * 928 / 720;
+
+    /*
+     * Vertical mapping remains unchanged:
+     *     480 -> 600
+     */
+    bm2lv.sy = 1024 * vram_lv.height / 480;
 #else
     // bmp to lv transformation
     // LCD: (0,0) -> (0,0)
@@ -653,6 +725,7 @@ int first_video_clip = 1;
 struct vram_info * get_yuv422_vram()
 {
     vram_params_update_if_dirty();
+
     
     if (digic_zoom_overlay_enabled()) // compute histograms and such on full-screen image
     {

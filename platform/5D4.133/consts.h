@@ -38,7 +38,8 @@
 // In bindGUIEventFromGUICBR, look for "LV Set" => arg0 = 8
 // Next, in SetGUIRequestMode, look at what code calls NotifyGUIEvent(8, something)
 // skip RECORDING variant for now
-#define GUIMODE_ML_MENU (lv ? 0x48 : GUIMODE_PLAY)
+extern volatile int lv_5d4;
+#define GUIMODE_ML_MENU (lv_5d4 ? 0x4D : GUIMODE_PLAY)
 
 // I can't find any official data. Unofficial say 100k
 #define CANON_SHUTTER_RATING 100000
@@ -66,8 +67,32 @@
 #define YUV422_LV_BUFFER_3 0x5FC0B800 // IMG_VRAM3?
 #define YUV422_LV_PITCH    1024
 
-#define YUV422_LV_BUFFER_DISPLAY_ADDR 0x0 // it expects this to be pointer to address
+/*
+ * 5D4.133 DispVram control block.
+ *
+ * Static RE + TEST104 hardware validation:
+ *   +0x74 = Ready image address
+ *   +0x78 = Active/current image address
+ */
+#define DISP_VRAM_STRUCT_PTR (*(unsigned int *)0x6CA8)
+#define DV_VRAM_READY (*(unsigned int *)(DISP_VRAM_STRUCT_PTR + 0x74))
+#define DV_VRAM_ACTIVE (*(unsigned int *)(DISP_VRAM_STRUCT_PTR + 0x78))
+
+#define YUV422_LV_BUFFER_DISPLAY_ADDR DV_VRAM_ACTIVE
 #define YUV422_HD_BUFFER_DMA_ADDR 0x0 // it expects this to be shamem_read(some_DMA_ADDR)
+
+/*
+ * Canon EOS 5D Mark IV FW 1.3.3
+ *
+ * Static RE + hardware validation:
+ * LvInfoToggle current state lives at 0x14ff8.
+ *
+ * Hardware mapping:
+ *   3 = Canon electronic level + histogram
+ *   4 = clean LiveView
+ */
+#define LV_OVERLAYS_MODE       MEM(0x14ff8)
+#define LV_OVERLAYS_MODE_CLEAN 4
 
 #define DISPLAY_IS_ON (*(int *)0x58f4)
 #define HALFSHUTTER_PRESSED (*(int *)0x58d8)
