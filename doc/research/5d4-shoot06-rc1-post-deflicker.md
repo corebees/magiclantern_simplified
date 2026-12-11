@@ -57,6 +57,8 @@ Fork build and hardware result, 2026-12-11:
   endurance result must not be attributed to the fork build.
 
 SHOOT06-RC1 is the feature release candidate, classified MAIN MILESTONE
-for this fork branch. Repeat the full hardware matrix and endurance test
-before considering promotion to `main`. No GitHub tag or release is
-proposed.
+for this fork branch. The CLEAN01 10/10 and 520-frame tests already
+establish the original implementation's endurance; the fork smoke test
+establishes that the integrated build runs on the camera. The two binary
+provenances remain distinct. No `main` promotion, GitHub tag or release
+is proposed.
