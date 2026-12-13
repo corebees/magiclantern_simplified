@@ -5152,12 +5152,23 @@ static struct md03_row {
 static int md06_spacing=12;
 
 static volatile int md04_cancel, md04_watch;
-static int md04_auto, md04_cycle, md04_count;
-static int md06_size=1, md06_wait, md06_long;
+static int md04_auto, md04_count;
+static int md06_size=1, md06_wait=1, md06_long;
 static int md05_limit = 1;
 static unsigned md13_start;
 static int md09_choice, md09_trigger;
-static int md05_mode, md05_shots = 1;
+static int md05_mode = 1, md05_shots;
+/* Zero means Unlimited only after an explicit selection. */
+static int md_shot_limit(int index)
+{
+    static const int values[] = {1,2,3,4,5,6,7,8,9,10,20,30,50,100,0};
+    return (unsigned)index < sizeof(values)/sizeof(values[0]) ? values[index] : 1;
+}
+static int md_limit_valid(int limit)
+{
+    return (limit >= 0 && limit <= 10) || limit == 20 || limit == 30 ||
+           limit == 50 || limit == 100;
+}
 void md04_stop(void)
 {
     if (md04_watch) md04_cancel = 1;
@@ -5210,7 +5221,8 @@ static int md03_once(void)
     if (rc) return rc;
     if (!md03_real || md03_called || ml_shutdown_requested) return -15;
     if (md04_cancel) return -21;
-    if (md09_trigger == 2 && (md05_limit < 1 || md05_limit > 10 || md04_count >= md05_limit || !get_halfshutter_pressed())) return -25;
+    if (!md_limit_valid(md05_limit) || (md05_limit && md04_count >= md05_limit)) return -25;
+    if (md09_trigger == 2 && !get_halfshutter_pressed()) return -25;
     md03_called = 1;
     md03_ret = take_a_pic(AF_DONT_CHANGE);
     for (int i = 0; i <= 20; i++)
@@ -5274,7 +5286,7 @@ extern volatile int gd5d4_z31y_exit_pending;
 extern int test149_5d4_gdraw_begin_rgba(uint32_t **, uint32_t *, uint32_t *, uint32_t *);
 extern int test149_5d4_gdraw_present_rgba(void);
 extern void test147_5d4_gdraw_disable(void);
-static int md16_option, md16_enabled, md16_owned, md16_flash, md16_last;
+static int md16_option=1, md16_enabled, md16_owned, md16_flash, md16_last;
 static unsigned md16_tick;
 static void md16_paint(uint32_t *p, unsigned stride, int step, int flash, int held)
 {
@@ -5435,7 +5447,7 @@ static void md08_eval(struct md08_sim *s, struct md03_row *r, unsigned dt, int t
 
 static int md09_allowed(int trigger, int real)
 {
-    return trigger >= 0 && trigger <= 2 && (!real || trigger != 2 || (md05_limit >= 1 && md05_limit <= 10));
+    return trigger >= 0 && trigger <= 2 && (!real || md_limit_valid(md05_limit));
 }
 static void md04_window(void)
 {
@@ -5469,8 +5481,8 @@ static void md04_window(void)
                 r->hit = md09_trigger == 1 ? r->change : r->stable;
             }
             if (!md03_real || !r->hit) md16_frame(r);
-            md03_hits += r->hit;
-            n++;
+            if (r->hit && md03_hits < 0x7fffffff) md03_hits++;
+            n = n == 0x7fffffff ? 2 : n+1;
             if (md03_real && r->hit)
             {
                 /* Retire the guide without waiting for a shared redraw,
@@ -5548,11 +5560,11 @@ static void md03_worker(void *arg)
     }
     md04_watch = 1;
     md_guide_startup();
-    for (md04_cycle=1; md04_cycle <= (md04_auto ? md05_limit : 1); md04_cycle++)
+    for (;;)
     {
         md04_window();
-        if (md03_called && !md03_ret && md03_after == md03_before+1) md04_count++;
-        if (!md04_auto || md04_cycle >= md05_limit || !md03_called || md03_result <= 0 ||
+        if (md03_called && !md03_ret && md03_after == md03_before+1 && md04_count < 0x7fffffff) md04_count++;
+        if (!md04_auto || (md05_limit && md04_count >= md05_limit) || !md03_called || md03_result <= 0 ||
             md03_ret || md03_after != md03_before+1 || ml_shutdown_requested) break;
         if (md09_trigger == 2)
         {
@@ -5592,7 +5604,7 @@ static void md03_begin(int real)
     md04_cancel = md04_count = 0;
     md06_long = md06_wait == 1;
     md06_spacing = md06_size == 0 ? 6 : md06_size == 2 ? 24 : 12;
-    md05_limit = real == 2 ? (md05_shots >= 1 && md05_shots <= 10 ? md05_shots : 1) : 1;
+    md05_limit = real == 2 ? md_shot_limit(md05_shots) : 1;
     md03_result = 0;
     if (!md09_allowed(md09_trigger, real)) { md03_result = -26; return; }
     md04_auto = real == 2;
@@ -5625,6 +5637,7 @@ static MENU_UPDATE_FUNC(md05_status)
 {
     if (md03_busy) MENU_SET_VALUE(md04_cancel ? "Stopping" : "Running");
     else if (md03_result == -27) MENU_SET_VALUE("Held %d", md04_count);
+    else if (md03_result == -21 && !md03_real) MENU_SET_VALUE("Hits %d", md03_hits);
     else if (md03_result == -21) MENU_SET_VALUE("Stop %d", md04_count);
     else if (md03_result == -1) MENU_SET_VALUE("Check LV");
     else if (md03_result == -2) MENU_SET_VALUE("Photo LV 1x");
@@ -5637,13 +5650,15 @@ static MENU_UPDATE_FUNC(md05_status)
     else if (md03_result < 0) MENU_SET_VALUE("Error %d", md03_result);
     else if (!md03_result) MENU_SET_VALUE("Ready");
     else if (!md03_real) MENU_SET_VALUE("Hits %d", md03_hits);
+    else if (!md05_limit) MENU_SET_VALUE("Shots %d", md04_count);
     else MENU_SET_VALUE("%d/%d", md04_count, md05_limit);
 }
 static MENU_UPDATE_FUNC(md05_action)
 {
     if (md03_busy) MENU_SET_VALUE("Busy");
-    else if (md05_mode == 1) MENU_SET_VALUE("Photo x%d", md05_shots);
-    else MENU_SET_VALUE("Simulate");
+    else if (md05_mode != 1) MENU_SET_VALUE("Test");
+    else if (!md_shot_limit(md05_shots)) MENU_SET_VALUE("Unlimited");
+    else MENU_SET_VALUE("Photo x%d", md_shot_limit(md05_shots));
 }
 #endif
 
@@ -5943,8 +5958,8 @@ static struct menu_entry shoot_menus[] = {
                 .name = "Mode",
                 .priv = &md05_mode,
                 .max = 1,
-                .choices = CHOICES("Simulate", "Photo"),
-                .help = "Simulate counts hits. Photo needs M, MF, fixed ISO.",
+                .choices = CHOICES("Test", "Photo"),
+                .help = "Test counts hits only. Photo needs M, MF, fixed ISO.",
             },
             {
                 .name = "Trigger",
@@ -5979,14 +5994,16 @@ static struct menu_entry shoot_menus[] = {
                 .priv = &md06_wait,
                 .max = 1,
                 .choices = CHOICES("12s", "Continuous"),
-                .help = "Wait per shot. DELETE stops continuous detection.",
+                .help = "Time per event. Continuous waits until a hit or DELETE.",
             },
             {
                 .name = "Shot limit",
                 .priv = &md05_shots,
-                .min = 1,
-                .max = 10,
-                .help = "Steady Hands requires release between shots.",
+                .min = 0,
+                .max = 14,
+                .choices = CHOICES("1","2","3","4","5","6","7","8","9","10",
+                                   "20","30","50","100","Unlimited"),
+                .help = "Photo only. DELETE stops Unlimited. Wait still applies.",
             },
             {
                 .name = "Start",
