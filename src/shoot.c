@@ -5267,6 +5267,89 @@ static int md03_sample(int n)
     return md03_gate();
 }
 
+/* Simulation only. The motion worker is the sole writer of guide state. */
+extern volatile int test147_5d4_gdraw_active;
+extern volatile int gd5d4_layer1_menu_entry_pending;
+extern volatile int gd5d4_z31y_exit_pending;
+extern int test149_5d4_gdraw_begin_rgba(uint32_t **, uint32_t *, uint32_t *, uint32_t *);
+extern int test149_5d4_gdraw_present_rgba(void);
+extern void test147_5d4_gdraw_disable(void);
+static int md16_option, md16_enabled, md16_owned, md16_flash, md16_last;
+static unsigned md16_tick;
+static void md16_paint(uint32_t *p, unsigned stride, int step, int flash, int held)
+{
+    /* Cell boundaries about (464,300), mapped to the 720 x 480 ML surface. */
+    int w = (12*step*720+464)/928, h = (8*step*480+300)/600;
+    int x0=360-w, x1=360+w-1, y0=240-h, y1=240+h-1;
+    uint32_t ink = indexed2rgb(flash ? COLOR_GREEN1 : COLOR_CYAN);
+    uint32_t edge = 0xff000000U;
+    for (int k=-1;k<=2;k++)
+    {
+        uint32_t col = k<0 || k==2 ? edge : ink;
+        for (int x=x0;x<=x1;x++)
+            p[(y0+k)*stride+x] = p[(y1-k)*stride+x] = col;
+        for (int y=y0;y<=y1;y++)
+            p[y*stride+x0+k] = p[y*stride+x1-k] = col;
+    }
+    if (held >= 0)
+        for (int j=0;j<7;j++)
+            for (int i=0;i<94;i++)
+                p[(y1+6+j)*stride+313+i] = j==0 || j==6 || i<2 || i>=92 ? edge :
+                    i-2 < held*3 ? indexed2rgb(COLOR_GREEN1) : 0xb0404040U;
+}
+static int md16_menu(void)
+{
+    return gui_menu_shown() || gd5d4_layer1_menu_entry_pending ||
+           gd5d4_z31y_exit_pending || (md03_menu_flags() & 0x7f);
+}
+static int md16_safe(void)
+{
+    return !md03_real && !md16_menu() && !(get_global_draw_setting() & 1) &&
+        DISPLAY_IS_ON && !lv_disp_mode && !sensor_cleaning && LiveViewApp_dialog &&
+        !md03_gate();
+}
+static void md16_drop_locked(void)
+{
+    if (md16_owned && !ml_shutdown_requested && !md16_menu() &&
+        !(get_global_draw_setting() & 1) && test147_5d4_gdraw_active)
+        test147_5d4_gdraw_disable();
+    md16_owned = 0;
+}
+static void md16_frame_locked(int held)
+{
+    if (!md16_safe()) { md16_drop_locked(); return; }
+    if (!md16_owned && test147_5d4_gdraw_active) return;
+    uint32_t *dst=0, pitch=0, ox=0, oy=0;
+    int rc=test149_5d4_gdraw_begin_rgba(&dst,&pitch,&ox,&oy);
+    md16_owned = !!test147_5d4_gdraw_active;
+    if (rc || !dst || pitch < 720 || ox > pitch-720)
+    {
+        md16_drop_locked();
+        return;
+    }
+    md16_paint(dst+oy*pitch+ox,pitch,md06_spacing,md16_flash,held);
+    if (!md16_safe() || test149_5d4_gdraw_present_rgba()) md16_drop_locked();
+}
+static void md16_frame(struct md03_row *r)
+{
+    if (!md16_enabled || md03_real) return;
+    if (r->hit) md16_flash=5;
+    int held=md09_trigger==2 ? r->steady : -1;
+    int key=(md16_flash ? 64 : 0)+held+1;
+    if (!md16_owned || key!=md16_last || r->ms-md16_tick>=500U)
+    {
+        BMP_LOCK( md16_frame_locked(held); )
+        md16_tick=r->ms;
+        md16_last=key;
+    }
+    if (md16_flash) md16_flash--;
+}
+static void md16_close(void)
+{
+    if (md16_owned) { BMP_LOCK( md16_drop_locked(); ) }
+    md16_enabled = md16_flash = 0;
+}
+
 struct md08_sim { int avg, warm, latch, held; };
 static void md08_eval(struct md08_sim *s, struct md03_row *r, unsigned dt, int threshold)
 {
@@ -5330,6 +5413,7 @@ static void md04_window(void)
                 md08_eval(&sim, r, dt, md03_limit);
                 r->hit = md09_trigger == 1 ? r->change : r->stable;
             }
+            if (!md03_real) md16_frame(r);
             md03_hits += r->hit;
             n++;
             if (md03_real && r->hit)
@@ -5434,6 +5518,7 @@ static void md03_worker(void *arg)
         md03_called = md03_hits = 0;
         md04_reselect = 1;
     }
+    md16_close();
     md04_watch = 0;
     md03_busy = 0;
 }
@@ -5442,6 +5527,7 @@ static void md03_begin(int real)
 {
     if (md03_busy) return;
     md09_trigger = md09_choice;
+    md16_enabled = !real && md16_option == 1;
     if (!lv_5d4 || is_movie_mode()) { md03_result = -1; return; }
     md04_reselect = md03_postshot_lv && gui_menu_shown() &&
         CURRENT_GUI_MODE == 0x4A && !lv_paused && !EXT_MONITOR_CONNECTED;
@@ -5822,6 +5908,13 @@ static struct menu_entry shoot_menus[] = {
                 .max = 2,
                 .choices = CHOICES("Small", "Medium", "Large"),
                 .help = "Centered area width is 15%, 30% or 60%.",
+            },
+            {
+                .name = "Area guide",
+                .priv = &md16_option,
+                .max = 1,
+                .choices = CHOICES("OFF", "ON"),
+                .help = "Simulate only. Global Draw OFF. Green marks a hit.",
             },
             {
                 .name = "Wait",
