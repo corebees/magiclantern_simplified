@@ -2038,16 +2038,125 @@ PROP_HANDLER( PROP_LAST_JOB_STATE )
     #endif
 }
 
+#ifdef CONFIG_5D4
+#include "timer.h"
+#include "shoot.h"
+/* FT05: preview with the wheel, commit on SET only. */
+static volatile unsigned ft05_seen, ft05_fault, ft05_pending;
+static volatile uint32_t ft05_word;
+static uint32_t ft05_payload;
+static unsigned ft05_sent, ft05_start;
+static int ft05_draft = -1;
+static uint32_t ft05_base;
+/* Canon FEC: signed low byte in a zero-extended 4-byte word. */
+static const struct { int raw; const char *label; } ft05_values[] = {
+    {-24,"-3"}, {-21,"-2 2/3"}, {-19,"-2 1/3"},
+    {-16,"-2"}, {-13,"-1 2/3"}, {-11,"-1 1/3"},
+    {-8,"-1"}, {-5,"-2/3"}, {-3,"-1/3"}, {0,"0"},
+    {3,"+1/3"}, {5,"+2/3"}, {8,"+1"},
+    {11,"+1 1/3"}, {13,"+1 2/3"}, {16,"+2"},
+    {19,"+2 1/3"}, {21,"+2 2/3"}, {24,"+3"}
+};
+#define FT05_SIZE ((int)(sizeof(ft05_values) / sizeof(ft05_values[0])))
+static int ft05_index(int raw)
+{
+    for (int i = 0; i < FT05_SIZE; i++) if (ft05_values[i].raw == raw) return i;
+    return -1;
+}
+static void ft05_observe(uint32_t word)
+{
+    if (word > 255u) { ft05_fault = 1; return; }
+    ft05_word = word;
+    ft05_seen = 1;
+    if (ft05_pending && word == ft05_payload) ft05_pending = 0;
+}
+static int ft05_ready(void)
+{
+    return !lv_5d4 && !lv && !lv_paused && CURRENT_GUI_MODE != 0x4A &&
+        shooting_mode == SHOOTMODE_M && !is_movie_mode() &&
+        drive_mode == DRIVE_SINGLE && !get_halfshutter_pressed() &&
+        !is_intervalometer_running() && !is_hdr_bracketing_enabled() &&
+        !ml_shutdown_requested && job_state_ready_to_take_pic();
+}
+void ft05_cancel(void) { ft05_draft = -1; }
+static int ft05_allowed(void)
+{
+    return gui_menu_shown() && ft05_seen && !ft05_fault &&
+        !ft05_pending && ft05_ready();
+}
+MENU_SELECT_FUNC(ft05_edit)
+{
+    (void)priv;
+    if (!ft05_allowed() || !delta) return;
+    uint32_t word = ft05_word;
+    int index = ft05_index((int8_t)word);
+    if (index < 0) return;
+    if (ft05_draft < 0 || ft05_base != word)
+    {
+        ft05_base = word;
+        ft05_draft = index;
+    }
+    int next = ft05_draft + (delta > 0 ? 1 : -1);
+    if (next >= 0 && next < FT05_SIZE) ft05_draft = next;
+    if (ft05_draft == index) ft05_cancel();
+}
+void ft05_commit(void)
+{
+    if (!ft05_allowed() || ft05_draft < 0 || ft05_draft >= FT05_SIZE) return;
+    if (ft05_base != ft05_word) { ft05_cancel(); return; }
+    unsigned now = get_ms_clock();
+    if (ft05_sent && now - ft05_start < 1500u) return;
+    int code = ft05_values[ft05_draft].raw;
+    ft05_cancel();
+    if (code == (int8_t)ft05_word) return;
+    ft05_payload = (uint32_t)(uint8_t)code;
+    ft05_start = now;
+    ft05_sent = 1;
+    ft05_pending = 1;
+    prop_request_change(PROP_STROBO_AECOMP, &ft05_payload, sizeof(ft05_payload));
+}
+MENU_UPDATE_FUNC(ft05_display)
+{
+    if (ft05_fault) { MENU_SET_VALUE("Invalid"); return; }
+    if (!ft05_seen) { MENU_SET_VALUE("Waiting"); return; }
+    if (ft05_pending)
+    {
+        if ((unsigned)get_ms_clock() - ft05_start >= 3000u) MENU_SET_VALUE("No confirm");
+        else MENU_SET_VALUE("Pending");
+        return;
+    }
+    uint32_t word = ft05_word;
+    int index = ft05_index((int8_t)word);
+    if (index < 0) { MENU_SET_VALUE("Check Canon"); return; }
+    if (!ft05_ready()) { MENU_SET_VALUE("Locked"); return; }
+    int dirty = ft05_draft >= 0 && ft05_base == word;
+    if (dirty) index = ft05_draft;
+    MENU_SET_ENABLED(ft05_values[index].raw != 0);
+    MENU_SET_VALUE("%s EV%s", ft05_values[index].label, dirty ? "*" : "");
+}
+#endif
+
 PROP_HANDLER(PROP_STROBO_AECOMP)
 {
+#ifdef CONFIG_5D4
+    if (property != PROP_STROBO_AECOMP) return;
+    if (!buf || len != 4) { ft05_fault = 1; return; }
+    ft05_observe(buf[0]);
+#endif
     lens_info.flash_ae = (int8_t) buf[0];
 }
 
 int lens_set_flash_ae(int fae)
 {
+#ifdef CONFIG_5D4
+    /* Keep the pre-existing unrestricted setter disabled on this port. */
+    (void)fae;
+    return 0;
+#else
     fae = round_flash_expo_comp(fae);
     prop_request_change_wait(PROP_STROBO_AECOMP, &fae, 4, 100);
     return lens_info.flash_ae == fae;
+#endif
 }
 
 PROP_HANDLER(PROP_HALF_SHUTTER)

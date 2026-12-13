@@ -5246,6 +5246,14 @@ void menu_entry_select(
     }
 
 #ifdef CONFIG_5D4
+    extern MENU_SELECT_FUNC(ft05_edit);
+    extern void ft05_commit(void);
+    extern void ft05_cancel(void);
+    if (entry->select == ft05_edit)
+    {
+        if (mode == 3) { ft05_commit(); return; }
+        if (mode == 2) ft05_cancel();
+    }
     /* MLU changes Canon state on SET only. Preserve native Q navigation. */
     extern MENU_SELECT_FUNC(mlu02_apply);
     extern MENU_SELECT_FUNC(mlu04_toggle);
@@ -9607,6 +9615,10 @@ static void menu_open()
 
 static void menu_close()
 {
+#ifdef CONFIG_5D4
+    extern void ft05_cancel(void);
+    ft05_cancel();
+#endif
 #ifdef CONFIG_5D4
     gd5d4_r27e_on_close();
 

@@ -5662,6 +5662,11 @@ static MENU_UPDATE_FUNC(md05_action)
 }
 #endif
 
+#if defined(CONFIG_5D4) && !defined(FEATURE_FLASH_TWEAKS)
+extern MENU_UPDATE_FUNC(ft05_display);
+extern MENU_SELECT_FUNC(ft05_edit);
+#endif
+
 static struct menu_entry shoot_menus[] = {
 
     /* SHOOT05: guarded Advanced Bracketing menu. */
@@ -6172,6 +6177,26 @@ static struct menu_entry shoot_menus[] = {
         #ifndef FEATURE_FLASH_TWEAKS
         #error This requires FEATURE_FLASH_TWEAKS.
         #endif 
+    #endif
+
+    #if defined(CONFIG_5D4) && !defined(FEATURE_FLASH_TWEAKS)
+    {
+        .name = "Flash FEC",
+        .update = ft05_display,
+        .icon_type = IT_SUBMENU,
+        .help = "Q: adjust flash compensation from -3 to +3 EV.",
+        .submenu_width = 710,
+        .children = (struct menu_entry[]) {
+            {
+                .name = "Compensation",
+                .update = ft05_display,
+                .select = ft05_edit,
+                .icon_type = IT_ACTION,
+                .help = "Wheel: preview. SET: apply. Q: discard and return.",
+            },
+            MENU_EOL
+        },
+    },
     #endif
 
     #ifdef FEATURE_FLASH_TWEAKS
