@@ -5267,7 +5267,7 @@ static int md03_sample(int n)
     return md03_gate();
 }
 
-/* Simulation only. The motion worker is the sole writer of guide state. */
+/* Optional LV guide. The motion worker is the sole writer of guide state. */
 extern volatile int test147_5d4_gdraw_active;
 extern volatile int gd5d4_layer1_menu_entry_pending;
 extern volatile int gd5d4_z31y_exit_pending;
@@ -5304,8 +5304,9 @@ static int md16_menu(void)
 }
 static int md16_safe(void)
 {
-    return !md03_real && !md16_menu() && !(get_global_draw_setting() & 1) &&
-        DISPLAY_IS_ON && !lv_disp_mode && !sensor_cleaning && LiveViewApp_dialog &&
+    return md16_enabled && !md16_menu() && !(get_global_draw_setting() & 1) &&
+        (DISPLAY_IS_ON || (md03_real && md04_reselect && md03_postshot_lv)) &&
+        !lv_disp_mode && !sensor_cleaning && LiveViewApp_dialog &&
         !md03_gate();
 }
 static void md16_drop_locked(void)
@@ -5332,7 +5333,7 @@ static void md16_frame_locked(int held)
 }
 static void md16_frame(struct md03_row *r)
 {
-    if (!md16_enabled || md03_real) return;
+    if (!md16_enabled || (md03_real && r->hit)) return;
     if (r->hit) md16_flash=5;
     int held=md09_trigger==2 ? r->steady : -1;
     int key=(md16_flash ? 64 : 0)+held+1;
@@ -5344,10 +5345,15 @@ static void md16_frame(struct md03_row *r)
     }
     if (md16_flash) md16_flash--;
 }
-static void md16_close(void)
+static void md17_hide(void)
 {
     if (md16_owned) { BMP_LOCK( md16_drop_locked(); ) }
-    md16_enabled = md16_flash = 0;
+    md16_flash = 0;
+}
+static void md16_close(void)
+{
+    md17_hide();
+    md16_enabled = 0;
 }
 
 struct md08_sim { int avg, warm, latch, held; };
@@ -5413,11 +5419,14 @@ static void md04_window(void)
                 md08_eval(&sim, r, dt, md03_limit);
                 r->hit = md09_trigger == 1 ? r->change : r->stable;
             }
-            if (!md03_real) md16_frame(r);
+            if (!md03_real || !r->hit) md16_frame(r);
             md03_hits += r->hit;
             n++;
             if (md03_real && r->hit)
             {
+                /* No presentation or dwell on a Photo hit. Drop our layer,
+                 * then let md03_once recheck cancellation, LV, card and HS. */
+                md17_hide();
                 md13_start = get_ms_clock();
                 rc = md03_once();
                 if (rc == 0 && md03_called && lv_5d4 && !ml_shutdown_requested)
@@ -5527,7 +5536,7 @@ static void md03_begin(int real)
 {
     if (md03_busy) return;
     md09_trigger = md09_choice;
-    md16_enabled = !real && md16_option == 1;
+    md16_enabled = md16_option == 1;
     if (!lv_5d4 || is_movie_mode()) { md03_result = -1; return; }
     md04_reselect = md03_postshot_lv && gui_menu_shown() &&
         CURRENT_GUI_MODE == 0x4A && !lv_paused && !EXT_MONITOR_CONNECTED;
@@ -5914,7 +5923,7 @@ static struct menu_entry shoot_menus[] = {
                 .priv = &md16_option,
                 .max = 1,
                 .choices = CHOICES("OFF", "ON"),
-                .help = "Simulate only. Global Draw OFF. Green marks a hit.",
+                .help = "Global Draw OFF. Guide hides before each photo.",
             },
             {
                 .name = "Wait",
