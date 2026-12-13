@@ -5377,6 +5377,34 @@ static void md16_close(void)
     md16_enabled = 0;
 }
 
+/* Preview only. Preserve the 800 ms startup guard before sampling.
+ * Never use a previous run's hit or steady count for the preview. */
+static void md_guide_startup(void)
+{
+    if (!md16_enabled) { msleep(800); return; }
+    unsigned start = get_ms_clock();
+    msleep(200);
+    for (int i = 0; i < 15; i++)
+    {
+        unsigned elapsed = (unsigned)get_ms_clock() - start;
+        if (elapsed >= 800 || md04_cancel || ml_shutdown_requested || !lv_5d4)
+            return;
+        if (!md16_owned && !md24_step && !md16_menu() && !lv_disp_mode &&
+            !sensor_cleaning && LiveViewApp_dialog && !md03_gate())
+        {
+            struct md03_row preview = {0};
+            preview.ms = start + elapsed;
+            md16_frame(&preview);
+        }
+        elapsed = (unsigned)get_ms_clock() - start;
+        if (elapsed >= 800) return;
+        unsigned left = 800 - elapsed;
+        msleep(left < 40 ? left : 40);
+    }
+    unsigned elapsed = (unsigned)get_ms_clock() - start;
+    if (elapsed < 800) msleep(800 - elapsed);
+}
+
 struct md08_sim { int avg, warm, latch, held; };
 static void md08_eval(struct md08_sim *s, struct md03_row *r, unsigned dt, int threshold)
 {
@@ -5519,7 +5547,7 @@ static void md03_worker(void *arg)
         return;
     }
     md04_watch = 1;
-    msleep(800);
+    md_guide_startup();
     for (md04_cycle=1; md04_cycle <= (md04_auto ? md05_limit : 1); md04_cycle++)
     {
         md04_window();
