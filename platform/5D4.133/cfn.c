@@ -11,7 +11,8 @@ static volatile unsigned mlu01_len;
 static volatile unsigned mlu01_seen;
 static volatile unsigned mlu02_pending, mlu02_target;
 static volatile unsigned mlu02_fault;
-static unsigned mlu02_start, mlu02_count;
+static volatile unsigned mlu02_start, mlu04_sent;
+static volatile int mlu04_auto, mlu04_expected;
 PROP_HANDLER(PROP_MLU)
 {
     if (property != PROP_MLU || !buf) return;
@@ -701,6 +702,7 @@ static void bulb_r120_auto_commit_tick(void)
     }
 }
 
+static void mlu04_tick(void);
 static void bulb_r116_task(void *unused)
 {
     (void)unused;
@@ -710,6 +712,7 @@ static void bulb_r116_task(void *unused)
         if (bulb_r116_state != BULB_R116_ARMED)
         {
             bulb_r120_auto_commit_tick();
+            if (mlu04_auto) mlu04_tick();
             msleep(100);
             continue;
         }
@@ -863,29 +866,77 @@ static int mlu02_ready(void)
      * even if the property changes during a GUI transition. */
     return !lv_5d4 && !lv && !lv_paused && CURRENT_GUI_MODE != 0x4A
         && shooting_mode == SHOOTMODE_M && !is_movie_mode()
-        && drive_mode == DRIVE_SINGLE && !get_halfshutter_pressed()
+        && !get_halfshutter_pressed()
         && !is_intervalometer_running() && !is_hdr_bracketing_enabled()
         && !ml_shutdown_requested && job_state_ready_to_take_pic()
         && bulb_r116_state != BULB_R116_ARMED
         && bulb_r116_state != BULB_R116_COUNTDOWN
         && bulb_r116_state != BULB_R116_FIRING;
 }
+static int mlu04_valid(void)
+{
+    return mlu01_seen && mlu01_len == 4 && !mlu02_fault && !mlu02_pending && mlu <= 1;
+}
+static void mlu04_request(unsigned target, int automatic, int drive)
+{
+    static uint32_t payload[2] = {0, 1};
+    unsigned now = get_ms_clock();
+    if (target > 1 || !mlu04_valid() || target == mlu || !mlu02_ready() ||
+        drive != drive_mode || mlu04_auto != automatic ||
+        (mlu04_sent && now - mlu02_start < 1500u)) return;
+    if (automatic)
+    {
+        if (gui_menu_shown() || CURRENT_GUI_MODE || gui_state != GUISTATE_IDLE ||
+            mlu != (unsigned)mlu04_expected) return;
+        mlu04_expected = target;
+    }
+    else if (!gui_menu_shown() || drive != DRIVE_SINGLE) return;
+    mlu02_start = now;
+    mlu02_target = target;
+    mlu04_sent = 1;
+    mlu02_pending = 1;
+    prop_request_change(PROP_MLU, &payload[target], sizeof(payload[0]));
+}
 static MENU_SELECT_FUNC(mlu02_apply)
 {
     (void)priv;
-    static uint32_t payload[2] = {0, 1};
-    if (delta != 1 || !gui_menu_shown() || !mlu01_seen || mlu01_len != 4 ||
-        mlu02_pending || mlu02_fault || mlu02_count >= 4 || !mlu02_ready()) return;
+    if (delta == 1) mlu04_request(1u - mlu, 0, DRIVE_SINGLE);
+}
+static MENU_SELECT_FUNC(mlu04_toggle)
+{
+    (void)priv;
+    if (delta != 1 || !gui_menu_shown() || mlu02_pending) return;
+    if (mlu04_auto) { mlu04_auto = 0; return; }
+    if (!mlu04_valid() || mlu || drive_mode != DRIVE_SINGLE || !mlu02_ready()) return;
+    mlu04_expected = 0;
+    mlu04_auto = 1;
+}
+static int mlu04_timer(int d)
+{
+    return d == DRIVE_SELFTIMER_2SEC || d == DRIVE_SELFTIMER_REMOTE;
+}
+/* Existing 100 ms task. Never change drive mode or trigger a shot. */
+static void mlu04_tick(void)
+{
+    static int candidate = -1;
+    static unsigned since;
+    int d = drive_mode;
+    if (!mlu04_auto || !mlu04_valid() || !mlu02_ready() || gui_menu_shown() ||
+        CURRENT_GUI_MODE || gui_state != GUISTATE_IDLE)
+    {
+        candidate = -1;
+        return;
+    }
+    /* A Canon-side change takes precedence. */
+    if (mlu != (unsigned)mlu04_expected) { mlu04_auto = 0; candidate = -1; return; }
     unsigned now = get_ms_clock();
-    if (mlu02_count && now - mlu02_start < 1500u) return;
-    unsigned current = mlu;
-    if (current > 1) return;
-    unsigned target = 1u - current;
-    mlu02_start = now;
-    mlu02_target = target;
-    mlu02_count++;
-    mlu02_pending = 1;
-    prop_request_change(PROP_MLU, &payload[target], sizeof(payload[0]));
+    if (candidate != d) { candidate = d; since = now; return; }
+    if (now - since < 500u) return;
+    mlu04_request(mlu04_timer(d), 1, d);
+}
+static MENU_UPDATE_FUNC(mlu04_display)
+{
+    MENU_SET_VALUE("%s D%d", mlu04_auto ? "Auto" : "Off", drive_mode);
 }
 static MENU_UPDATE_FUNC(mlu01_display)
 {
@@ -899,9 +950,10 @@ static MENU_UPDATE_FUNC(mlu01_display)
         return;
     }
     const char *state = mlu ? "ON" : "OFF";
-    if (mlu02_count >= 4) MENU_SET_VALUE("%s Limit", state);
-    else if (!mlu02_ready()) MENU_SET_VALUE("%s Locked", state);
-    else MENU_SET_VALUE("%s %d/4", state, (int)mlu02_count);
+    if (!mlu02_ready()) MENU_SET_VALUE("%s Locked", state);
+    else if (mlu04_auto) MENU_SET_VALUE("%s Auto", state);
+    else if (drive_mode != DRIVE_SINGLE) MENU_SET_VALUE("%s Locked", state);
+    else MENU_SET_VALUE("%s", state);
 }
 
 static struct menu_entry bulb_observer_menu[] =
@@ -911,6 +963,13 @@ static struct menu_entry bulb_observer_menu[] =
         .update = mlu01_display,
         .select_Q = mlu02_apply,
         .help = "Q: toggle Canon MLU. M, single, LV off, no bracket.",
+    },
+    {
+        .name = "MLU Self-Timer",
+        .update = mlu04_display,
+        .select_Q = mlu04_toggle,
+        .help = "Q: start in M, Single, MLU OFF. Stop keeps Canon state.",
+        .help2 = "Auto: MLU on for 2s/10s. Return to Single before stop.",
     },
     {
         .name = "Canon Bulb Timer",
