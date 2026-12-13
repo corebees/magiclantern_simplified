@@ -12752,6 +12752,66 @@ static int gd5d4_g11i_info_fade_in(void)
     return rc;
 }
 
+/* MD20: only this worker tracks moving buffers. Do not change DISPLAY_IS_ON,
+ * menu transitions, capture eligibility or other overlay configurations. */
+static int md20_moving(unsigned ptr, unsigned active, unsigned now)
+{
+    static unsigned base, last, edge;
+    static int moving;
+    if (!ptr || !active || active == 0x01000000U || (active & 3U) ||
+        ptr != base || (unsigned)(now - edge) > 400U)
+    {
+        base = ptr;
+        last = active;
+        edge = now;
+        moving = 0;
+        return 0;
+    }
+    if (active != last)
+    {
+        moving = last && last != 0x01000000U && !(last & 3U);
+        edge = now;
+        last = active;
+    }
+    return moving;
+}
+
+static int md_overlay_live(int ordinary, int *waiting)
+{
+    extern volatile int md03_postshot_lv;
+    *waiting = 0;
+    if (!ordinary || !md03_postshot_lv || !(global_draw & 1) ||
+        focus_peaking || live_gnd_enabled ||
+        (!waveform_draw && !hist_draw && !zebra_draw) ||
+        (waveform_draw && waveform_size != 0) ||
+        (hist_draw && hist_type != 0) ||
+        (zebra_draw && zebra_colorspace != 0) ||
+        ml_shutdown_requested || sensor_cleaning || EXT_MONITOR_CONNECTED ||
+        is_movie_mode() || PLAY_OR_QR_MODE || lv_dispsize != 1 ||
+        gd5d4_z31y_exit_pending || gd5d4_g11i_info_busy ||
+        gd5d4_g11i_info_return_pending ||
+        LV_OVERLAYS_MODE != LV_OVERLAYS_MODE_CLEAN)
+        return md20_moving(0,0,0);
+    unsigned ptr = DISP_VRAM_STRUCT_PTR;
+    if (!ptr || (ptr & 3U)) return md20_moving(0,0,0);
+    unsigned active = DV_VRAM_ACTIVE;
+    if (ptr != DISP_VRAM_STRUCT_PTR || !active || active == 0x01000000U ||
+        (active & 3U)) return md20_moving(0,0,0);
+    int ok = md20_moving(ptr,active,(unsigned)get_ms_clock());
+    *waiting = !ok;
+    return ok;
+}
+
+/* Vary only the idle wait while seeking a real buffer change.
+ * Avoid a fixed 100 ms phase with three rotating surfaces at 30 fps. */
+static int md_overlay_delay(int waiting)
+{
+    static unsigned tries;
+    if (!waiting) { tries = 0; return 100; }
+    if (tries < 6) { tries++; return 20; }
+    return 110;
+}
+
 static void
 gd5d4_gdraw_task(void *unused)
 {
@@ -12890,9 +12950,9 @@ gd5d4_gdraw_task(void *unused)
         int gd5d4_waveform_legacy_mode = 0;
 #endif
 
-        int safe_lv =
+        int md20_display = !!DISPLAY_IS_ON;
+        int md20_eligible =
             lv_5d4 &&
-            DISPLAY_IS_ON &&
             lv_disp_mode == 0 &&
             !lv_paused &&
             !gui_menu_shown() &&
@@ -12904,6 +12964,10 @@ gd5d4_gdraw_task(void *unused)
             LiveViewApp_dialog &&
             job_state_ready_to_take_pic();
 
+        int waiting_for_buffer;
+        int md20_live = md_overlay_live(!md20_display && md20_eligible, &waiting_for_buffer);
+        int overlay_delay = md_overlay_delay(waiting_for_buffer);
+        int safe_lv = md20_eligible && (md20_display || md20_live);
         gd5d4_g10q_worker_flags = (gdraw_owned ? 1U : 0U) | (safe_lv ? 2U : 0U);
         gd5d4_g11c_finish_empty_exit(safe_lv);
 
@@ -13555,7 +13619,7 @@ gd5d4_gdraw_task(void *unused)
             }
         }
 
-        msleep(100);
+        msleep(overlay_delay);
     }
 }
 
