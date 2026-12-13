@@ -939,7 +939,9 @@ static MENU_UPDATE_FUNC(mlu04_display)
     const char *drive = drive_mode == DRIVE_SINGLE ? "Single" :
                         drive_mode == DRIVE_SELFTIMER_2SEC ? "2s" :
                         drive_mode == DRIVE_SELFTIMER_REMOTE ? "10s" : "Other";
-    MENU_SET_VALUE("%s (%s)", mlu04_auto ? "ON" : "OFF", drive);
+    const int active = !!mlu04_auto;
+    MENU_SET_ENABLED(active);
+    MENU_SET_VALUE("%s (%s)", active ? "ON" : "OFF", drive);
 }
 static MENU_UPDATE_FUNC(mlu01_display)
 {
@@ -952,7 +954,9 @@ static MENU_UPDATE_FUNC(mlu01_display)
         else MENU_SET_VALUE("Pending");
         return;
     }
-    const char *state = mlu ? "ON" : "OFF";
+    const int active = !!mlu;
+    MENU_SET_ENABLED(active);
+    const char *state = active ? "ON" : "OFF";
     if (!mlu02_ready()) MENU_SET_VALUE("%s Locked", state);
     else if (mlu04_auto) MENU_SET_VALUE("%s Auto", state);
     else if (drive_mode != DRIVE_SINGLE) MENU_SET_VALUE("%s Locked", state);
