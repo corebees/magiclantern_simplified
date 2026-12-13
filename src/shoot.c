@@ -5109,6 +5109,400 @@ extern MENU_SELECT_FUNC(rawphoto_classic_toggle_select);
 extern struct menu_entry rawphoto_classic_children[];
 #endif
 
+#ifdef FEATURE_5D4_MD03
+#if !defined(CONFIG_5D4_133) || defined(FEATURE_MOTION_DETECT)
+#error MD03 requires 5D4.133 with legacy motion detection disabled
+#endif
+
+/* Single owner, one finite run. No changes to the shooting task or overlays. */
+static volatile int md03_busy;
+static volatile int md03_result;
+static int md03_threshold = 12;
+static int md03_limit, md03_hits;
+struct md03_state { int quiet, armed; };
+static int md03_step(struct md03_state *state, int d, unsigned dt, int threshold)
+{
+    if (d < 0 || dt > 220)
+    {
+        state->quiet = state->armed = 0;
+        return 0;
+    }
+    if (dt > 150)
+    {
+        state->quiet = 0;
+        return 0; /* skip this comparison, retain an existing arm */
+    }
+    if (state->armed && d >= threshold)
+    {
+        state->quiet = state->armed = 0;
+        return 1;
+    }
+    if (!state->armed)
+    {
+        state->quiet = d <= 3 ? state->quiet + 1 : 0;
+        if (state->quiet >= 5) state->armed = 1;
+    }
+    return 0;
+}
+static uint8_t md03_grid[2][24*16];
+static struct md03_row {
+    unsigned ms;
+    int y, d, hs, hit, ae, change, steady, stable;
+} md06_stage;
+static int md06_spacing=12;
+
+static volatile int md04_cancel, md04_watch;
+static int md04_auto, md04_cycle, md04_count;
+static int md06_size=1, md06_wait, md06_long;
+static int md05_limit = 1;
+static unsigned md13_start;
+static int md09_choice, md09_trigger;
+static int md05_mode, md05_shots = 1;
+void md04_stop(void)
+{
+    if (md04_watch) md04_cancel = 1;
+}
+static int md03_real, md03_called, md03_before, md03_after, md03_ret;
+static struct card_info *md03_card;
+volatile int md03_postshot_lv;
+static int md04_reselect;
+extern unsigned md03_menu_flags(void);
+extern struct dialog *LiveViewApp_dialog;
+static int md04_lv_ok(void)
+{
+    if (DISPLAY_IS_ON) return 1;
+    if (!md04_reselect || !md03_postshot_lv || !LiveViewApp_dialog ||
+        sensor_cleaning || lv_disp_mode != 0 || !DISP_VRAM_STRUCT_PTR ||
+        (md03_menu_flags() & 0x7f)) return 0;
+    return 1;
+}
+static int md03_gate(void)
+{
+    if (md04_cancel) return -21;
+    if (ml_shutdown_requested || !lv_5d4 || lv_paused ||
+        gui_menu_shown() || PLAY_OR_QR_MODE || CURRENT_GUI_MODE != 0 ||
+        gui_state != GUISTATE_IDLE) return -1;
+    if (is_movie_mode() || !NOT_RECORDING || EXT_MONITOR_CONNECTED ||
+        lv_dispsize != 1) return -2;
+    if (intervalometer_running || rawphoto_classic_ui_on || s05_preview_enabled ||
+        !job_state_ready_to_take_pic()) return -3;
+    if (!md04_lv_ok()) return -20;
+    return 0;
+}
+
+static int md03_ready(void)
+{
+    extern int ml_taking_pic;
+    if (shooting_mode != SHOOTMODE_M || is_bulb_mode() || !lens_info.raw_iso ||
+        drive_mode != DRIVE_SINGLE || !is_manual_focus()) return -12;
+    if (interval_enabled || hdr_enabled || aeb_setting || ml_taking_pic ||
+        lens_info.job_state || (md09_trigger != 2 && get_halfshutter_pressed())) return -13;
+    if (!md03_card || get_shooting_card() != md03_card ||
+        md03_card->file_number != md03_before) return -14;
+    return 0;
+}
+
+static int md03_once(void)
+{
+    int rc = md03_gate();
+    if (rc) return rc;
+    rc = md03_ready();
+    if (rc) return rc;
+    if (!md03_real || md03_called || ml_shutdown_requested) return -15;
+    if (md04_cancel) return -21;
+    if (md09_trigger == 2 && (md05_limit < 1 || md05_limit > 10 || md04_count >= md05_limit || !get_halfshutter_pressed())) return -25;
+    md03_called = 1;
+    md03_ret = take_a_pic(AF_DONT_CHANGE);
+    for (int i = 0; i <= 20; i++)
+    {
+        if (ml_shutdown_requested || get_shooting_card() != md03_card) return -14;
+        md03_after = md03_card->file_number;
+        if (md03_after != md03_before || i == 20) break;
+        msleep(100);
+    }
+    if (md03_ret) return -16;
+    return md03_after == md03_before + 1 ? 0 : -17;
+}
+
+/* 24 x 16 points, centered at (464,300). UYVY, Y at odd byte offsets. */
+static void md07_region(struct md03_row *r, const volatile uint8_t *p, int n, int bank)
+{
+    uint8_t *cur = md03_grid[n & 1], *prev = md03_grid[(n & 1)^1];
+    int sum = 0, diff = 0, k = 0;
+    for (int j = 0; j < 16; j++)
+        for (int i = 0; i < 24; i++, k++)
+        {
+            int x = 464 + (2*i - 23) * (6 << bank) / 2;
+            int yy = 300 + (2*j - 15) * (6 << bank) / 2;
+            int y = p[yy*1856 + 2*x + 1];
+            cur[k] = y;
+            sum += y;
+            if (n) diff += ABS(y - prev[k]);
+        }
+    r->y = sum / k;
+    r->d = n ? 2*diff / k : -1;
+}
+
+static void md03_measure(struct md03_row *r, const volatile uint8_t *p, int n)
+{
+    md07_region(r, p, n, md06_spacing == 6 ? 0 : md06_spacing == 12 ? 1 : 2);
+}
+
+static int md03_sample(int n)
+{
+    int rc = md03_gate();
+    if (rc) return rc;
+    if (!DISP_VRAM_STRUCT_PTR) return -4;
+    struct vram_info *v = get_yuv422_vram();
+    if (!v || v->pitch != 1856 || v->height != 600 || v->width != 1024)
+        return -5;
+    unsigned a = DV_VRAM_ACTIVE;
+    if (!a || a == 0x01000000 || (a & 3) || !v->vram ||
+        CACHEABLE(a) != v->vram) return -6;
+    struct md03_row *r = &md06_stage;
+    r->ms = get_ms_clock();
+    r->hs = !!get_halfshutter_pressed();
+    md03_measure(r, UNCACHEABLE(a), n);
+    if (!lv_5d4 || !DISP_VRAM_STRUCT_PTR || a != DV_VRAM_ACTIVE) return -7;
+    return md03_gate();
+}
+
+struct md08_sim { int avg, warm, latch, held; };
+static void md08_eval(struct md08_sim *s, struct md03_row *r, unsigned dt, int threshold)
+{
+    int y = r->y / 2;
+    r->change = r->stable = 0;
+    if (r->d < 0 || dt > 150)
+    {
+        s->avg = 100*y;
+        /* A missed buffer invalidates comparisons, not prior settling time.
+         * Skip the gap, rebase Y, and require a fresh steady interval. */
+        if (r->d < 0 || dt > 350) s->warm = 0;
+        s->latch = 0;
+        s->held = 0;
+        r->ae = -1;
+        r->steady = 0;
+        return;
+    }
+    int delta = s->avg/100 - y;
+    r->ae = delta < 0 ? -delta : delta;
+    if (s->warm < 40) s->warm++;
+    else if (!s->latch && r->ae >= threshold) r->change = s->latch = 1;
+    if (r->ae <= threshold/2) s->latch = 0;
+    s->avg = s->avg*90/100 + y*10;
+    if (!r->hs || r->d > threshold) s->held = 0;
+    else if (s->held < 30 && ++s->held == 30) r->stable = 1;
+    r->steady = s->held;
+}
+
+static int md09_allowed(int trigger, int real)
+{
+    return trigger >= 0 && trigger <= 2 && (!real || trigger != 2 || (md05_limit >= 1 && md05_limit <= 10));
+}
+static void md04_window(void)
+{
+    if (!md09_allowed(md09_trigger, md03_real)) { md03_result = -22; return; }
+    int n = 0, rc = -1;
+    struct md03_state state = {0};
+    struct md08_sim sim = {0};
+    unsigned previous = 0;
+    int streak = 0;
+    while ((md06_long || n < 120) && !ml_shutdown_requested)
+    {
+        if (md03_real)
+        {
+            rc = md03_gate();
+            if (!rc) rc = md03_ready();
+            if (rc) break;
+        }
+        rc = md03_sample(n);
+        if (!rc)
+        {
+            struct md03_row *r = &md06_stage;
+            streak = 0;
+            if (!n && md03_real && md09_trigger == 2 && r->hs) { rc = -24; break; }
+            unsigned dt = n ? r->ms - previous : 0;
+            previous = r->ms;
+            if (md09_trigger == 0)
+                r->hit = md03_step(&state, r->d, dt, md03_limit);
+            else
+            {
+                md08_eval(&sim, r, dt, md03_limit);
+                r->hit = md09_trigger == 1 ? r->change : r->stable;
+            }
+            md03_hits += r->hit;
+            n++;
+            if (md03_real && r->hit)
+            {
+                md13_start = get_ms_clock();
+                rc = md03_once();
+                if (rc == 0 && md03_called && lv_5d4 && !ml_shutdown_requested)
+                {
+                    md03_postshot_lv = 1;
+                }
+                break;
+            }
+        }
+        else if (rc != -6 && rc != -7) break;
+        else { if (++streak >= 20) break; }
+        msleep(100);
+    }
+    md03_result = ml_shutdown_requested ? -10 : (rc ? rc : n);
+}
+
+/* Only a fresh half-press may start another steady capture. */
+static int md12_wait_release(void)
+{
+    int up = 0, polls = 0;
+    /* MD12: held HS was reported low at +380..2591 ms.
+     * Enforce a separate minimum even if GUI logging is disabled. */
+    for (int i = 0; i < 180 && polls < 100; ++i)
+    {
+        if (md04_cancel || ml_shutdown_requested || gui_menu_shown() ||
+            !lv_5d4 || !md03_postshot_lv || !md03_card ||
+            md03_card != get_shooting_card() || md03_card->file_number != md03_after)
+            return -21;
+        unsigned elapsed = (unsigned)get_ms_clock() - md13_start;
+        if (elapsed < 3500U) { msleep(50); continue; }
+        polls++;
+        if (get_halfshutter_pressed() || HALFSHUTTER_PRESSED || dofpreview)
+            up = 0;
+        else if (++up == 3) return 0;
+        msleep(50);
+    }
+    return -27;
+}
+
+/* Let LV and the Canon job settle between automatic captures only. */
+static int md14_recover(void)
+{
+    int ready = 0;
+    for (int i = 0; i < 100; i++)
+    {
+        if (md04_cancel || ml_shutdown_requested || gui_menu_shown() ||
+            !lv_5d4 || !md03_postshot_lv || !md03_card ||
+            md03_card != get_shooting_card() || md03_card->file_number != md03_after)
+            return -21;
+        if ((unsigned)get_ms_clock() - md13_start >= 1500U &&
+            !lens_info.job_state && job_state_ready_to_take_pic() && !lv_paused)
+        {
+            if (++ready == 3) return 0;
+        }
+        else ready = 0;
+        msleep(50);
+    }
+    return -28;
+}
+
+static void md03_worker(void *arg)
+{
+    for (int i = 0; i < 100 && gui_menu_shown() && !ml_shutdown_requested; i++)
+        msleep(100);
+    if (gui_menu_shown() || ml_shutdown_requested)
+    {
+        md03_result = -1;
+        md03_busy = 0;
+        return;
+    }
+    md04_watch = 1;
+    msleep(800);
+    for (md04_cycle=1; md04_cycle <= (md04_auto ? md05_limit : 1); md04_cycle++)
+    {
+        md04_window();
+        if (md03_called && !md03_ret && md03_after == md03_before+1) md04_count++;
+        if (!md04_auto || md04_cycle >= md05_limit || !md03_called || md03_result <= 0 ||
+            md03_ret || md03_after != md03_before+1 || ml_shutdown_requested) break;
+        if (md09_trigger == 2)
+        {
+            int rc = md12_wait_release();
+            if (rc) { md03_result = rc; break; }
+        }
+        else
+        {
+            int rc = md14_recover();
+            if (rc) { md03_result = rc; break; }
+        }
+        if (md04_cancel || gui_menu_shown() || !lv_5d4 || !md03_postshot_lv ||
+            get_halfshutter_pressed() || !md03_card || md03_card != get_shooting_card() ||
+            md03_card->file_number != md03_after)
+        {
+            md03_result = -21;
+            break;
+        }
+        md03_before = md03_after;
+        md03_ret = md03_after = -1;
+        md03_called = md03_hits = 0;
+        md04_reselect = 1;
+    }
+    md04_watch = 0;
+    md03_busy = 0;
+}
+
+static void md03_begin(int real)
+{
+    if (md03_busy) return;
+    md09_trigger = md09_choice;
+    if (!lv_5d4 || is_movie_mode()) { md03_result = -1; return; }
+    md04_reselect = md03_postshot_lv && gui_menu_shown() &&
+        CURRENT_GUI_MODE == 0x4A && !lv_paused && !EXT_MONITOR_CONNECTED;
+    md04_cancel = md04_count = 0;
+    md06_long = md06_wait == 1;
+    md06_spacing = md06_size == 0 ? 6 : md06_size == 2 ? 24 : 12;
+    md05_limit = real == 2 ? (md05_shots >= 1 && md05_shots <= 10 ? md05_shots : 1) : 1;
+    md03_result = 0;
+    if (!md09_allowed(md09_trigger, real)) { md03_result = -26; return; }
+    md04_auto = real == 2;
+    md03_real = !!real;
+    md03_called = 0;
+    md03_ret = md03_before = md03_after = -1;
+    md03_card = NULL;
+    if (real)
+    {
+        md03_card = get_shooting_card();
+        if (md03_card) md03_before = md03_card->file_number;
+    }
+    md03_limit = md03_threshold;
+    md03_hits = 0;
+    md03_busy = 1;
+    if ((unsigned)task_create("md03", 0x1c, 0x5000, md03_worker, 0) & 1)
+    {
+        md03_result = -11;
+        md03_busy = 0;
+    }
+}
+
+MENU_SELECT_FUNC(md05_start)
+{
+    if (md03_busy || !gui_menu_shown()) return;
+    md03_begin(md05_mode == 1 ? 2 : 0);
+    if (md03_busy) menu_close_submenu();
+}
+static MENU_UPDATE_FUNC(md05_status)
+{
+    if (md03_busy) MENU_SET_VALUE(md04_cancel ? "Stopping" : "Running");
+    else if (md03_result == -27) MENU_SET_VALUE("Held %d", md04_count);
+    else if (md03_result == -21) MENU_SET_VALUE("Stop %d", md04_count);
+    else if (md03_result == -1) MENU_SET_VALUE("Check LV");
+    else if (md03_result == -2) MENU_SET_VALUE("Photo LV 1x");
+    else if (md03_result == -12) MENU_SET_VALUE("M MF ISO");
+    else if (md03_result == -13) MENU_SET_VALUE("Camera busy");
+    else if (md03_result == -14) MENU_SET_VALUE("Check card");
+    else if (md03_result == -24) MENU_SET_VALUE("Release first");
+    else if (md03_result == -25) MENU_SET_VALUE("Released");
+    else if (md03_result == -28) MENU_SET_VALUE("LV timeout");
+    else if (md03_result < 0) MENU_SET_VALUE("Error %d", md03_result);
+    else if (!md03_result) MENU_SET_VALUE("Ready");
+    else if (!md03_real) MENU_SET_VALUE("Hits %d", md03_hits);
+    else MENU_SET_VALUE("%d/%d", md04_count, md05_limit);
+}
+static MENU_UPDATE_FUNC(md05_action)
+{
+    if (md03_busy) MENU_SET_VALUE("Busy");
+    else if (md05_mode == 1) MENU_SET_VALUE("Photo x%d", md05_shots);
+    else MENU_SET_VALUE("Simulate");
+}
+#endif
+
 static struct menu_entry shoot_menus[] = {
 
     /* SHOOT05: guarded Advanced Bracketing menu. */
@@ -5387,6 +5781,68 @@ static struct menu_entry shoot_menus[] = {
                 .min = 1,
                 .max = 20,
                 .help = "Picture taken when sound level becomes X dB above average.",
+            },
+            MENU_EOL
+        },
+    },
+    #endif
+    #ifdef FEATURE_5D4_MD03
+    {
+        .name = "Motion Detect",
+        .select = menu_open_submenu,
+        .icon_type = IT_SUBMENU,
+        .update = md05_status,
+        .submenu_width = 680,
+        .help = "Photo LV 1x. SET for settings and Start.",
+        .children = (struct menu_entry[]) {
+            {
+                .name = "Mode",
+                .priv = &md05_mode,
+                .max = 1,
+                .choices = CHOICES("Simulate", "Photo"),
+                .help = "Simulate counts hits. Photo needs M, MF, fixed ISO.",
+            },
+            {
+                .name = "Trigger",
+                .priv = &md09_choice,
+                .max = 2,
+                .choices = CHOICES("Frame Difference", "Exposure Change", "Steady Hands"),
+                .help = "Exposure warms up for 4s. Steady needs 3s half-press.",
+            },
+            {
+                .name = "Trigger level",
+                .priv = &md03_threshold,
+                .min = 4,
+                .max = 30,
+                .help = "Lower detects less change or requires steadier hands.",
+            },
+            {
+                .name = "Detect size",
+                .priv = &md06_size,
+                .max = 2,
+                .choices = CHOICES("Small", "Medium", "Large"),
+                .help = "Centered area width is 15%, 30% or 60%.",
+            },
+            {
+                .name = "Wait",
+                .priv = &md06_wait,
+                .max = 1,
+                .choices = CHOICES("12s", "Continuous"),
+                .help = "Wait per shot. DELETE stops continuous detection.",
+            },
+            {
+                .name = "Shot limit",
+                .priv = &md05_shots,
+                .min = 1,
+                .max = 10,
+                .help = "Steady Hands requires release between shots.",
+            },
+            {
+                .name = "Start",
+                .select = md05_start,
+                .update = md05_action,
+                .icon_type = IT_ACTION,
+                .help = "SET then DELETE to run. DELETE again to stop.",
             },
             MENU_EOL
         },

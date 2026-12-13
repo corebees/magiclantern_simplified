@@ -250,6 +250,11 @@ PROP_HANDLER( PROP_LV_ACTION )
 {
 #ifdef CONFIG_5D4
     lv_5d4 = !buf[0];
+#ifdef FEATURE_5D4_MD03
+    extern volatile int md03_postshot_lv;
+    extern void md04_stop(void);
+    if (!lv_5d4) { md03_postshot_lv = 0; md04_stop(); }
+#endif
 #else
     lv = !buf[0];
 #endif

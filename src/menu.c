@@ -5245,6 +5245,10 @@ void menu_entry_select(
         return;
     }
 
+#ifdef FEATURE_5D4_MD03
+    extern MENU_SELECT_FUNC(md05_start);
+    if (entry->select == md05_start && mode != 3) return;
+#endif
     /* note: entry->select() can delete itself (see e.g. file_man) */
     /* we must be careful to prevent using entry if this happened */
     /* fixme: better solution? */
@@ -5562,13 +5566,32 @@ CONFIG_INT("menu.upside.down", menu_upside_down, 0);
 
 
 
+/* DISPLAY_IS_ON may remain false after a verified MD03 exposure.
+ * Only an already committed LiveView menu host may render or accept keys.
+ * Never reinterpret the display bit for capture or general overlays. */
+#ifdef FEATURE_5D4_MD03
+extern volatile int md03_postshot_lv;
+static int md03_menu_display_ok(void)
+{
+    if (DISPLAY_IS_ON) return 1;
+    if (!md03_postshot_lv || !menu_shown || !lv_5d4 ||
+        !testlv6_lv_menu_no_host_5d4 || CURRENT_GUI_MODE != 0x4A ||
+        lv_paused || ml_shutdown_requested || EXT_MONITOR_CONNECTED ||
+        is_movie_mode() || sensor_cleaning)
+        return 0;
+    return 1;
+}
+#else
+#define md03_menu_display_ok() (DISPLAY_IS_ON)
+#endif
+
 static void
 menu_redraw_do()
 {
     menu_damage = 0;
     //~ g_submenu_width = 720;
 
-    if (!DISPLAY_IS_ON)
+    if (!md03_menu_display_ok())
         return;
     if (sensor_cleaning)
         return;
@@ -6138,7 +6161,7 @@ TASK_CREATE( "menu_redraw_task", menu_redraw_task, 0, 0x1a, 0x8000 );
 void
 menu_redraw()
 {
-    if (!DISPLAY_IS_ON)
+    if (!md03_menu_display_ok())
         return;
     if (ml_shutdown_requested)
         return;
@@ -6151,7 +6174,7 @@ menu_redraw()
 static void
 menu_redraw_full()
 {
-    if (!DISPLAY_IS_ON)
+    if (!md03_menu_display_ok())
         return;
     if (ml_shutdown_requested)
         return;
@@ -6854,7 +6877,7 @@ handle_ml_menu_keys(struct event * event)
 
     if (!menu_shown)
         return 1;
-    if (!DISPLAY_IS_ON)
+    if (!md03_menu_display_ok())
     {
         if (event->param != BGMT_PRESS_HALFSHUTTER)
             return 1;
@@ -8609,6 +8632,16 @@ testlv15b_lv_gs_read_5d4(unsigned int addr)
 }
 
 
+
+#ifdef FEATURE_5D4_MD03
+unsigned md03_menu_flags(void)
+{
+    return (!!menu_shown) | ((!!gd5d4_layer1_menu_entry_pending)<<1) |
+        ((!!gd5d4_z31y_exit_pending)<<2) | ((!!testlv2_lv_curtain_visible_5d4)<<3) |
+        ((!!testlv4_lv_cleanup_pending_5d4)<<4) | ((!!testlv5_canon_layer0_disabled_5d4)<<5) |
+        ((!!testlv15b_lv_q_host_pending_5d4)<<6) | ((!!dofpreview)<<7) | ((!!md03_postshot_lv)<<8);
+}
+#endif
 
 static void
 testlv15b_lv_q_host_poll_cbr()

@@ -524,6 +524,13 @@ static void gd5d4_r27b_track(struct event *event)
 
 int handle_common_events_by_feature(struct event * event)
 {
+#ifdef FEATURE_5D4_MD03
+    extern void md04_stop(void);
+    if (event->type == 0 && !IS_FAKE(event) && event->param == BGMT_TRASH)
+        md04_stop();
+    if (event->type == 0 && !IS_FAKE(event) &&
+        event->param == BGMT_MENU) md04_stop();
+#endif
 #ifdef CONFIG_5D4
     gd5d4_r27b_track(event);
 #endif

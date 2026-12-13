@@ -49,3 +49,6 @@
 
 /* SHOOT04-R122-A: restore native ML Intervalometer. */
 #define FEATURE_INTERVALOMETER
+
+/* SHOOT07 diagnostic and explicit single shot */
+#define FEATURE_5D4_MD03
