@@ -897,12 +897,12 @@ static void mlu04_request(unsigned target, int automatic, int drive)
     mlu02_pending = 1;
     prop_request_change(PROP_MLU, &payload[target], sizeof(payload[0]));
 }
-static MENU_SELECT_FUNC(mlu02_apply)
+MENU_SELECT_FUNC(mlu02_apply)
 {
     (void)priv;
     if (delta == 1) mlu04_request(1u - mlu, 0, DRIVE_SINGLE);
 }
-static MENU_SELECT_FUNC(mlu04_toggle)
+MENU_SELECT_FUNC(mlu04_toggle)
 {
     (void)priv;
     if (delta != 1 || !gui_menu_shown() || mlu02_pending) return;
@@ -936,7 +936,10 @@ static void mlu04_tick(void)
 }
 static MENU_UPDATE_FUNC(mlu04_display)
 {
-    MENU_SET_VALUE("%s D%d", mlu04_auto ? "Auto" : "Off", drive_mode);
+    const char *drive = drive_mode == DRIVE_SINGLE ? "Single" :
+                        drive_mode == DRIVE_SELFTIMER_2SEC ? "2s" :
+                        drive_mode == DRIVE_SELFTIMER_REMOTE ? "10s" : "Other";
+    MENU_SET_VALUE("%s (%s)", mlu04_auto ? "ON" : "OFF", drive);
 }
 static MENU_UPDATE_FUNC(mlu01_display)
 {
@@ -961,15 +964,27 @@ static struct menu_entry bulb_observer_menu[] =
     {
         .name = "Mirror Lockup",
         .update = mlu01_display,
-        .select_Q = mlu02_apply,
-        .help = "Q: toggle Canon MLU. M, single, LV off, no bracket.",
-    },
-    {
-        .name = "MLU Self-Timer",
-        .update = mlu04_display,
-        .select_Q = mlu04_toggle,
-        .help = "Q: start in M, Single, MLU OFF. Stop keeps Canon state.",
-        .help2 = "Auto: MLU on for 2s/10s. Return to Single before stop.",
+        .select = mlu02_apply,
+        .icon_type = IT_SUBMENU,
+        .submenu_width = 710,
+        .help = "SET: toggle in M, Single, LV off. Q: settings.",
+        .help2 = "Turn off Auto Self-Timer before manual control.",
+        .children = (struct menu_entry[]) {
+            {
+                .name = "Canon MLU",
+                .update = mlu01_display,
+                .select = mlu02_apply,
+                .help = "SET: toggle mirror lockup. Q: back.",
+            },
+            {
+                .name = "Auto Self-Timer",
+                .update = mlu04_display,
+                .select = mlu04_toggle,
+                .help = "SET: start/stop. Start in M, Single, MLU OFF. Q: back.",
+                .help2 = "Return to Single first. Stop keeps Canon state.",
+            },
+            MENU_EOL
+        },
     },
     {
         .name = "Canon Bulb Timer",

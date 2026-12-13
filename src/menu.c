@@ -5245,6 +5245,14 @@ void menu_entry_select(
         return;
     }
 
+#ifdef CONFIG_5D4
+    /* MLU changes Canon state on SET only. Preserve native Q navigation. */
+    extern MENU_SELECT_FUNC(mlu02_apply);
+    extern MENU_SELECT_FUNC(mlu04_toggle);
+    if ((mode == 0 || mode == 1) &&
+        (entry->select == mlu02_apply || entry->select == mlu04_toggle))
+        return;
+#endif
 #ifdef FEATURE_5D4_MD03
     extern MENU_SELECT_FUNC(md05_start);
     if (entry->select == md05_start && mode != 3) return;
