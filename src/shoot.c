@@ -5297,6 +5297,14 @@ static void md16_paint(uint32_t *p, unsigned stride, int step, int flash, int he
                 p[(y1+6+j)*stride+313+i] = j==0 || j==6 || i<2 || i>=92 ? edge :
                     i-2 < held*3 ? indexed2rgb(COLOR_GREEN1) : 0xb0404040U;
 }
+/* MD25: publish the active detection guide under the existing BMP lock.
+ * Global Draw alone owns the shared surface and the presentation. */
+static int md24_step, md24_flash, md24_bar;
+int md24_guide_step(void) { return md24_step; }
+void md24_paint(uint32_t *p, unsigned stride)
+{
+    if (md24_step) md16_paint(p,stride,md24_step,md24_flash,md24_bar);
+}
 static int md16_menu(void)
 {
     return gui_menu_shown() || gd5d4_layer1_menu_entry_pending ||
@@ -5318,6 +5326,19 @@ static void md16_drop_locked(void)
 }
 static void md16_frame_locked(int held)
 {
+    md24_step = 0;
+    if (get_global_draw_setting() & 1)
+    {
+        if (md16_enabled && !md16_menu() && !lv_disp_mode &&
+            !sensor_cleaning && LiveViewApp_dialog && !md03_gate())
+        {
+            md24_step = md06_spacing;
+            md24_flash = md16_flash;
+            md24_bar = held;
+        }
+        md16_owned = 0;
+        return;
+    }
     if (!md16_safe()) { md16_drop_locked(); return; }
     if (!md16_owned && test147_5d4_gdraw_active) return;
     uint32_t *dst=0, pitch=0, ox=0, oy=0;
@@ -5347,7 +5368,7 @@ static void md16_frame(struct md03_row *r)
 }
 static void md17_hide(void)
 {
-    if (md16_owned) { BMP_LOCK( md16_drop_locked(); ) }
+    if (md16_owned || md24_step) { BMP_LOCK( md24_step = 0; md16_drop_locked(); ) }
     md16_flash = 0;
 }
 static void md16_close(void)
@@ -5424,7 +5445,7 @@ static void md04_window(void)
             n++;
             if (md03_real && r->hit)
             {
-                /* No presentation or dwell on a Photo hit. Drop our layer,
+                /* Retire the guide without waiting for a shared redraw,
                  * then let md03_once recheck cancellation, LV, card and HS. */
                 md17_hide();
                 md13_start = get_ms_clock();
@@ -5923,7 +5944,7 @@ static struct menu_entry shoot_menus[] = {
                 .priv = &md16_option,
                 .max = 1,
                 .choices = CHOICES("OFF", "ON"),
-                .help = "Global Draw OFF. Guide hides before each photo.",
+                .help = "With GD: Luma or Small Waveform. Hides on hit.",
             },
             {
                 .name = "Wait",

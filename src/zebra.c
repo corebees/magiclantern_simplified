@@ -7661,6 +7661,7 @@ struct gd5d4_z19_state
      * dedicated XIMR surface.
      */
     uint32_t z31y_menu_generation;
+    int md24_step;
 
 };
 
@@ -10523,6 +10524,22 @@ gd5d4_render_zebra_luma_rgba_locked(void)
      * Steady-state cells remain in place and only changed cells
      * are rewritten below.
      */
+    /* MD24: per-surface retirement. Invalidate once, so unchanged
+     * Zebra cells under the former outline are rebuilt too. */
+    extern int md24_guide_step(void);
+    extern void md24_paint(uint32_t *, unsigned);
+    int guide = 0;
+    if (md24_guide_step() && !z31y_menu_live && !gui_menu_shown() &&
+        !gd5d4_layer1_menu_entry_pending && !gd5d4_z31y_exit_pending &&
+        !gd5d4_g10t_entry_render && !gd5d4_z31y_transition_bridge_active &&
+        !gd5d4_g11i_info_render && LV_OVERLAYS_MODE == LV_OVERLAYS_MODE_CLEAN &&
+        (global_draw & 1) && lv_5d4 && !lv_paused && CURRENT_GUI_MODE == 0 &&
+        (!waveform_draw || waveform_size == 0) && (!hist_draw || hist_type == 0) &&
+        (!zebra_draw || zebra_colorspace == 0) && pitch >= 720 && ox <= pitch-720)
+        guide = md24_guide_step();
+    if (z19->md24_step && z19->md24_step != guide && !z31y_menu_live)
+        z19->full_clear = 1;
+    z19->md24_step = guide;
     gd5d4_g10j_stamp(20, (uint32_t)z19->full_clear);
     if (
         !z31y_menu_live &&
@@ -11314,6 +11331,8 @@ const int gd5d4_g4_scan_iters =
     );
     gd5d4_draw_large_waveform_rgba_cached(dst, pitch, ox, oy);
 #endif
+    if (guide && !gd5d4_layer1_menu_entry_pending && !gui_menu_shown())
+        md24_paint(dst + oy*pitch + ox, pitch);
     if (phase_capture) phase.wf1 = get_ms_clock();
 
     if (
