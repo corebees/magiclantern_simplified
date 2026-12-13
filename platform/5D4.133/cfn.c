@@ -5,7 +5,24 @@
 // on 5D4 these are not CFn, but in main menus
 GENERIC_GET_ALO
 GENERIC_GET_HTP
-GENERIC_GET_MLU
+/* SHOOT08 MLU01: reuse the existing Canon subscription. */
+static volatile uint32_t mlu;
+static volatile unsigned mlu01_len;
+static volatile unsigned mlu01_seen;
+static volatile unsigned mlu02_pending, mlu02_target;
+static volatile unsigned mlu02_fault;
+static unsigned mlu02_start, mlu02_count;
+PROP_HANDLER(PROP_MLU)
+{
+    if (property != PROP_MLU || !buf) return;
+    if (len >= sizeof(mlu)) mlu = buf[0];
+    mlu01_len = len;
+    mlu01_seen = 1;
+    if (len != 4 || mlu > 1) mlu02_fault = 1;
+    if (mlu02_pending && !mlu02_fault && mlu == mlu02_target)
+        mlu02_pending = 0;
+}
+int get_mlu(void) { return mlu; }
 //GENERIC_SET_MLU
 
 // SJE FIXME need to fill in more stuff here
@@ -837,8 +854,64 @@ static MENU_UPDATE_FUNC(bulb_r120_parent_update)
     }
 }
 
+#include "timer.h"
+
+/* MLU02: no writes on redraw, on boot or in the property handler. */
+static int mlu02_ready(void)
+{
+    /* PROP_LV_ACTION updates lv_5d4, not lv. Reject the LV menu host
+     * even if the property changes during a GUI transition. */
+    return !lv_5d4 && !lv && !lv_paused && CURRENT_GUI_MODE != 0x4A
+        && shooting_mode == SHOOTMODE_M && !is_movie_mode()
+        && drive_mode == DRIVE_SINGLE && !get_halfshutter_pressed()
+        && !is_intervalometer_running() && !is_hdr_bracketing_enabled()
+        && !ml_shutdown_requested && job_state_ready_to_take_pic()
+        && bulb_r116_state != BULB_R116_ARMED
+        && bulb_r116_state != BULB_R116_COUNTDOWN
+        && bulb_r116_state != BULB_R116_FIRING;
+}
+static MENU_SELECT_FUNC(mlu02_apply)
+{
+    (void)priv;
+    static uint32_t payload[2] = {0, 1};
+    if (delta != 1 || !gui_menu_shown() || !mlu01_seen || mlu01_len != 4 ||
+        mlu02_pending || mlu02_fault || mlu02_count >= 4 || !mlu02_ready()) return;
+    unsigned now = get_ms_clock();
+    if (mlu02_count && now - mlu02_start < 1500u) return;
+    unsigned current = mlu;
+    if (current > 1) return;
+    unsigned target = 1u - current;
+    mlu02_start = now;
+    mlu02_target = target;
+    mlu02_count++;
+    mlu02_pending = 1;
+    prop_request_change(PROP_MLU, &payload[target], sizeof(payload[0]));
+}
+static MENU_UPDATE_FUNC(mlu01_display)
+{
+    if (!mlu01_seen) { MENU_SET_VALUE("Waiting"); return; }
+    if (mlu02_fault || mlu01_len != 4 || mlu > 1) { MENU_SET_VALUE("Invalid"); return; }
+    if (mlu02_pending)
+    {
+        if ((unsigned)get_ms_clock() - mlu02_start >= 3000u)
+            MENU_SET_VALUE("No confirm");
+        else MENU_SET_VALUE("Pending");
+        return;
+    }
+    const char *state = mlu ? "ON" : "OFF";
+    if (mlu02_count >= 4) MENU_SET_VALUE("%s Limit", state);
+    else if (!mlu02_ready()) MENU_SET_VALUE("%s Locked", state);
+    else MENU_SET_VALUE("%s %d/4", state, (int)mlu02_count);
+}
+
 static struct menu_entry bulb_observer_menu[] =
 {
+    {
+        .name = "Mirror Lockup",
+        .update = mlu01_display,
+        .select_Q = mlu02_apply,
+        .help = "Q: toggle Canon MLU. M, single, LV off, no bracket.",
+    },
     {
         .name = "Canon Bulb Timer",
         .select = menu_open_submenu,
